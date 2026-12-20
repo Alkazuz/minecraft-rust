@@ -1,0 +1,24 @@
+# Rust build output
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local runtime configuration (server address, username, asset paths)
+/config.toml
+/logs/
+*.log
+
+# Nothing from a Minecraft installation is ever vendored into the repo:
+# assets, libraries and resource packs are read from the player's own install.
+/assets/
+/resourcepacks/
+*.minecraft/
+/jars/
+/versions/
+
+# Editor / OS noise
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db

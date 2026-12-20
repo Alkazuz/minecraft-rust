@@ -1,0 +1,15 @@
+[package]
+name = "mc-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+log.workspace = true
+flate2 = "1"
+aes = "0.8"
+sha1 = "0.10"
+rsa = { version = "0.9", features = ["sha1"] }
+rand = "0.8"
+uuid = { version = "1", features = ["v4"] }

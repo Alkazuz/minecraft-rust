@@ -1,0 +1,16 @@
+[package]
+name = "mc-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+wgpu = "31"
+png = "0.18"
+serde_json = "1"
+mc-world = { path = "../mc-world" }
+zip = "9.10.0"
+pollster = "1.0.3"

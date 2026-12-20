@@ -1,0 +1,344 @@
+//! Window, input and the frame loop.
+
+mod args;
+mod headless;
+mod perf;
+
+use std::collections::HashSet;
+use std::sync::mpsc::channel;
+use std::sync::Arc;
+use std::time::Instant;
+
+use mc_client::hud::{self, DebugStats, HudTheme};
+use mc_client::{ConnectionState, Game, Timer};
+use mc_proto::net;
+use mc_render::assets::Assets;
+use mc_render::atlas;
+use mc_render::camera::Camera;
+use mc_render::Renderer;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{DeviceEvent, ElementState, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{CursorGrabMode, Window, WindowId};
+
+fn main() -> anyhow::Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
+    let args = args::Args::parse()?;
+    log::info!("{}", args.summary());
+
+    if args.headless > 0.0 {
+        let Some((host, port)) = args.server.clone() else {
+            anyhow::bail!("--headless needs --server");
+        };
+        return headless::run(
+            &args.assets_dir,
+            &args.resource_packs,
+            (host, port),
+            args.username.clone(),
+            args.view_distance,
+            std::time::Duration::from_secs_f32(args.headless),
+            args.auto_walk,
+        );
+    }
+
+    let event_loop = EventLoop::new()?;
+    event_loop.set_control_flow(ControlFlow::Poll);
+
+    let mut app = App { args, state: None };
+    event_loop.run_app(&mut app)?;
+    Ok(())
+}
+
+struct App {
+    args: args::Args,
+    state: Option<State>,
+}
+
+struct State {
+    window: Arc<Window>,
+    renderer: Renderer,
+    game: Game,
+    camera: Camera,
+    timer: Timer,
+    theme: HudTheme,
+    show_debug: bool,
+    keys: HashSet<KeyCode>,
+    grabbed: bool,
+    sensitivity: f32,
+
+    fps_counter: perf::FpsCounter,
+    frame_started: Instant,
+    packet_estimate: u64,
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.state.is_some() {
+            return;
+        }
+
+        let window = Arc::new(
+            event_loop
+                .create_window(
+                    Window::default_attributes()
+                        .with_title("RustCraft 1.8.8")
+                        .with_inner_size(LogicalSize::new(1280.0, 720.0)),
+                )
+                .expect("create window"),
+        );
+
+        let instance = wgpu::Instance::default();
+        let surface = instance
+            .create_surface(window.clone())
+            .expect("create surface");
+
+        let assets = Assets::new(&self.args.assets_dir, &self.args.resource_packs);
+        let atlas = Arc::new(atlas::build(&assets, &[]));
+        log::info!(
+            "atlas {}x{} ({} px cells, {} animated)",
+            atlas.width,
+            atlas.height,
+            atlas.cell,
+            atlas.animated.len()
+        );
+
+        let font = assets.font();
+        let renderer = Renderer::new(
+            &instance,
+            surface,
+            window.inner_size().width,
+            window.inner_size().height,
+            &atlas,
+            font,
+        );
+
+        let mut game = Game::new(atlas, self.args.view_distance, self.args.mesh_threads);
+
+        if let Some((host, port)) = &self.args.server {
+            let (tx, rx) = channel();
+            let net = net::spawn(host.clone(), *port, self.args.username.clone(), false, tx);
+            game.connect(host.clone(), *port, self.args.username.clone(), rx, net);
+        }
+
+        let mut camera = Camera::new();
+        camera.fov = self.args.fov;
+        camera.aspect = window.inner_size().width as f32 / window.inner_size().height.max(1) as f32;
+        camera.far = (self.args.view_distance as f32 * 16.0 * 2.0).max(256.0);
+        camera.fog_end = ((self.args.view_distance as f32 * 16.0 - 16.0).max(64.0)) as f64;
+        camera.fog_start = camera.fog_end * 0.55;
+        camera.update();
+
+        let mut state = State {
+            window,
+            renderer,
+            game,
+            camera,
+            timer: Timer::new(20.0),
+            theme: HudTheme::default(),
+            show_debug: true,
+            keys: HashSet::new(),
+            grabbed: false,
+            sensitivity: 0.12,
+            fps_counter: perf::FpsCounter::default(),
+            frame_started: Instant::now(),
+            packet_estimate: 0,
+        };
+        state.grab_mouse(true);
+        self.state = Some(state);
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(state) = self.state.as_mut() else { return };
+
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                if size.width > 0 && size.height > 0 {
+                    state.renderer.resize(size.width, size.height);
+                    state.camera.aspect = size.width as f32 / size.height as f32;
+                    state.camera.update();
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let PhysicalKey::Code(code) = event.physical_key else { return };
+                if event.state == ElementState::Pressed {
+                    state.keys.insert(code);
+                    state.on_key_pressed(code);
+                } else {
+                    state.keys.remove(&code);
+                }
+                state.apply_input();
+            }
+            WindowEvent::Focused(focused) => {
+                if !focused {
+                    state.grab_mouse(false);
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                state.frame(Instant::now());
+            }
+            _ => {}
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: winit::event::DeviceId,
+        event: DeviceEvent,
+    ) {
+        let Some(state) = self.state.as_mut() else { return };
+        if let DeviceEvent::MouseMotion { delta } = event {
+            if state.grabbed {
+                state.camera.yaw += delta.0 as f32 * state.sensitivity;
+                state.camera.pitch += delta.1 as f32 * state.sensitivity;
+                state.camera.pitch = state.camera.pitch.clamp(-90.0, 90.0);
+                state.camera.yaw = state.camera.yaw.rem_euclid(360.0);
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(state) = self.state.as_ref() {
+            state.window.request_redraw();
+        }
+    }
+}
+
+impl State {
+    fn grab_mouse(&mut self, grab: bool) {
+        self.grabbed = grab;
+        if grab {
+            let _ = self.window.set_cursor_grab(CursorGrabMode::Locked);
+            self.window.set_cursor_visible(false);
+        } else {
+            let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+            self.window.set_cursor_visible(true);
+        }
+    }
+
+    fn on_key_pressed(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Escape => {
+                if self.grabbed {
+                    self.grab_mouse(false);
+                }
+            }
+            KeyCode::F3 => self.show_debug = !self.show_debug,
+            KeyCode::F11 => {
+                let fullscreen = self.window.fullscreen().is_none();
+                self.window.set_fullscreen(if fullscreen {
+                    Some(winit::window::Fullscreen::Borderless(None))
+                } else {
+                    None
+                });
+            }
+            KeyCode::F1 => self.theme.text_scale = if self.theme.text_scale > 1.0 { 1.0 } else { 2.0 },
+            _ => {
+                if !self.grabbed {
+                    self.grab_mouse(true);
+                }
+            }
+        }
+    }
+
+    fn apply_input(&mut self) {
+        let keys = &self.keys;
+        let has = |code: KeyCode| keys.contains(&code);
+        let input = &mut self.game.player.input;
+        input.forward = has(KeyCode::KeyW);
+        input.back = has(KeyCode::KeyS);
+        input.left = has(KeyCode::KeyA);
+        input.right = has(KeyCode::KeyD);
+        input.jump = has(KeyCode::Space);
+        input.sneak = has(KeyCode::ShiftLeft) || has(KeyCode::ControlLeft);
+        input.sprint = has(KeyCode::ShiftLeft) || has(KeyCode::ControlLeft);
+    }
+
+    fn frame(&mut self, now: Instant) {
+        let frame_ms = (now - self.frame_started).as_secs_f32() * 1000.0;
+        self.frame_started = now;
+        self.fps_counter.frame(frame_ms);
+
+        self.timer.update();
+        let ticks = self.timer.elapsed_ticks.min(10);
+        for _ in 0..ticks {
+            self.game.tick();
+        }
+
+        self.game.poll_network();
+        self.game.update_meshes(&mut self.renderer);
+        self.renderer.update_animations(self.fps_counter.elapsed_ms());
+
+        // Camera follows the player's eye.
+        let player = &self.game.player;
+        let eye = player.eye_height();
+        self.camera.pos = [
+            player.motion.pos[0],
+            player.motion.pos[1] + eye,
+            player.motion.pos[2],
+        ];
+        self.camera.yaw = player.motion.yaw;
+        self.camera.pitch = player.motion.pitch;
+        self.camera.update();
+
+        let (width, height) = (self.renderer.config.width, self.renderer.config.height);
+        self.renderer.begin_hud();
+        hud::draw_crosshair(&mut self.renderer, width, height);
+
+        if self.show_debug {
+            let stats = DebugStats {
+                fps: self.fps_counter.fps(),
+                frame_ms: self.fps_counter.average_ms(),
+                x: player.motion.pos[0],
+                y: player.motion.pos[1],
+                z: player.motion.pos[2],
+                yaw: player.motion.yaw,
+                pitch: player.motion.pitch,
+                chunks: self.game.world.chunk_count(),
+                sections_drawn: self.renderer.visible_sections(&self.camera),
+                sections_queued: self.game.meshes.in_flight(),
+                gpu_bytes: self.renderer.gpu_bytes,
+                chunk_bytes: self.game.world.chunk_bytes(),
+                rss_mb: perf::resident_mb(),
+                packet_count: self.packet_estimate,
+                tick: self.game.tick_count,
+                view_distance: self.game.view_distance,
+                sprinting: player.motion.sprinting,
+                flying: player.motion.flying,
+                on_ground: player.motion.on_ground,
+                server: self.game.server_address.clone(),
+                username: self.game.username.clone(),
+            };
+            hud::draw_debug(&mut self.renderer, &stats, &self.theme);
+        }
+
+        hud::draw_chat(&mut self.renderer, &self.game.chat, height, &self.theme);
+
+        if let Some(reason) = &self.game.disconnect_reason {
+            if self.game.state == ConnectionState::Disconnected {
+                let text = format!("Disconnected: {reason}");
+                hud::draw_text_shadowed(
+                    &mut self.renderer,
+                    &text,
+                    width as f32 * 0.5 - hud::text_width(&text, 2.0) * 0.5,
+                    40.0,
+                    2.0,
+                    [255, 96, 96, 255],
+                );
+            }
+        }
+
+        let sky = self.game.sky_color();
+        self.renderer.render(&self.camera, sky, self.game.sky_light);
+
+        self.window.set_title(&format!(
+            "RustCraft 1.8.8 — {} fps — {} chunks",
+            self.fps_counter.fps(),
+            self.game.world.chunk_count()
+        ));
+    }
+}

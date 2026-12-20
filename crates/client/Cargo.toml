@@ -1,0 +1,21 @@
+[package]
+name = "client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustcraft"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+env_logger.workspace = true
+log.workspace = true
+winit = "0.30"
+pollster = "1"
+wgpu = "31"
+mc-proto = { path = "../mc-proto" }
+mc-world = { path = "../mc-world" }
+mc-render = { path = "../mc-render" }
+mc-client = { path = "../mc-client" }
