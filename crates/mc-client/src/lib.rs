@@ -10,6 +10,7 @@ pub mod mesh_sched;
 pub mod player;
 pub mod sound;
 pub mod timer;
+pub mod view_model;
 
 pub use container::{Container, ContainerKind};
 pub use entities::{EntityKind, RemoteEntity};

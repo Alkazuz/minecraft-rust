@@ -69,11 +69,15 @@ pub struct Renderer {
     entity_capacity: u64,
     /// Selection-outline geometry, drawn with the block atlas' white cell.
     outline_vertices: Vec<Vertex>,
+    /// Held block geometry (block atlas) and held item sprite (item atlas).
+    held_block_vertices: Vec<Vertex>,
+    held_item_vertices: Vec<Vertex>,
     /// Bitmap font metrics, built from the player's own font sheet.
     font: Option<crate::font::Font>,
     /// One batch per HUD texture, drawn back to front.
     hud_batches: [HudBatch; HUD_LAYERS],
     hud_bind_groups: [wgpu::BindGroup; HUD_LAYERS],
+    item_bind_group: wgpu::BindGroup,
     /// Kept alive for the lifetime of the bind groups.
     #[allow(dead_code)]
     hud_texture: wgpu::Texture,
@@ -418,7 +422,7 @@ impl Renderer {
             hud_bind_group,
             chunk_bind_group.clone(),
             gui_bind_group,
-            item_bind_group,
+            item_bind_group.clone(),
             entity_bind_group.clone(),
         ];
 
@@ -603,6 +607,7 @@ impl Renderer {
             hud_batches,
             gui_texture,
             item_texture,
+            item_bind_group,
             first_frame: true,
             entity_texture,
             entity_bind_group,
@@ -610,6 +615,8 @@ impl Renderer {
             entity_buffer,
             entity_capacity: 65536,
             outline_vertices: Vec::new(),
+            held_block_vertices: Vec::new(),
+            held_item_vertices: Vec::new(),
             animated: atlas.animated.clone(),
             atlas_cell: atlas.cell,
             gpu_bytes: 0,
@@ -743,6 +750,13 @@ impl Renderer {
     /// Selection outline for the targeted block.
     pub fn set_outline_vertices(&mut self, vertices: Vec<Vertex>) {
         self.outline_vertices = vertices;
+    }
+
+    /// First-person view model: the held block (block atlas) and the held item
+    /// sprite (item atlas), both in world space in front of the camera.
+    pub fn set_held_vertices(&mut self, block: Vec<Vertex>, item: Vec<Vertex>) {
+        self.held_block_vertices = block;
+        self.held_item_vertices = item;
     }
 
     /// Clears the HUD batches; call before pushing quads.
@@ -1000,6 +1014,29 @@ impl Renderer {
                 );
                 pass.set_vertex_buffer(0, self.entity_buffer.slice(..));
                 pass.draw(0..self.outline_vertices.len() as u32, 0..1);
+            }
+
+            // Held block and item, drawn last so they sit over the terrain.
+            if !self.held_block_vertices.is_empty() {
+                self.queue.write_buffer(
+                    &self.entity_buffer,
+                    0,
+                    bytemuck::cast_slice(&self.held_block_vertices),
+                );
+                pass.set_bind_group(0, &self.chunk_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.entity_buffer.slice(..));
+                pass.draw(0..self.held_block_vertices.len() as u32, 0..1);
+            }
+
+            if !self.held_item_vertices.is_empty() {
+                self.queue.write_buffer(
+                    &self.entity_buffer,
+                    0,
+                    bytemuck::cast_slice(&self.held_item_vertices),
+                );
+                pass.set_bind_group(0, &self.item_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.entity_buffer.slice(..));
+                pass.draw(0..self.held_item_vertices.len() as u32, 0..1);
             }
 
             // Entities share the world pipeline but use the skin atlas.

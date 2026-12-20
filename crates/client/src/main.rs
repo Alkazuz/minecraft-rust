@@ -541,8 +541,11 @@ impl State {
         // Entity and selection geometry for this frame.
         let partial = self.timer.render_partial_ticks;
         let camera_pos = self.camera.pos;
-        self.renderer
-            .set_entity_vertices(self.game.build_entity_geometry(camera_pos, partial));
+        let mut entities = self.game.build_entity_geometry(camera_pos, partial);
+        let (held_block, held_item, mut held_arm) = self.game.build_held_item(camera_pos);
+        entities.append(&mut held_arm);
+        self.renderer.set_entity_vertices(entities);
+        self.renderer.set_held_vertices(held_block, held_item);
         self.renderer.set_outline_vertices(self.game.build_outline());
 
         let (width, height) = (self.renderer.config.width, self.renderer.config.height);
@@ -558,6 +561,7 @@ impl State {
             );
         } else {
             hud::draw_crosshair(&mut self.renderer, width, height);
+            hud::draw_player_stats(&mut self.renderer, &self.game, width, height);
             hud::draw_hotbar(&mut self.renderer, &self.game, width, height);
         }
 

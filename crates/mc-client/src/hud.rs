@@ -446,3 +446,86 @@ pub fn slot_under_mouse(
     }
     None
 }
+
+/// Health, armour, hunger, experience and breath, in the vanilla layout above
+/// the hotbar.
+pub fn draw_player_stats(renderer: &mut Renderer, game: &crate::Game, width: u32, height: u32) {
+    let scale = gui_scale(width, height);
+    let center = width as f32 * 0.5;
+    let left = center - 91.0 * scale;
+    let right = center + 91.0 * scale;
+    let hotbar_top = height as f32 - 22.0 * scale;
+
+    let icon = |renderer: &mut Renderer, x: f32, y: f32, sx: u32, sy: u32| {
+        if let Some(uv) = game.gui_atlas.sub_rect("icons", sx, sy, 9, 9) {
+            renderer.push_hud_gui_quad(x, y, 9.0 * scale, 9.0 * scale, uv, [255; 4]);
+        }
+    };
+
+    // Health: ten hearts, full or half.
+    let health = game.player.health.max(0.0);
+    let hearts_y = hotbar_top - 17.0 * scale;
+    for i in 0..10 {
+        let x = left + i as f32 * 8.0 * scale;
+        icon(renderer, x, hearts_y, 16, 0);
+        let value = health - (i as f32) * 2.0;
+        if value >= 1.0 {
+            icon(renderer, x, hearts_y, 52, 0);
+        } else if value >= 0.5 {
+            icon(renderer, x, hearts_y, 61, 0);
+        }
+    }
+
+    // Armour, when wearing any.
+    let armor = game.armor_points();
+    if armor > 0 {
+        let armor_y = hearts_y - 10.0 * scale;
+        for i in 0..10 {
+            let x = left + i as f32 * 8.0 * scale;
+            icon(renderer, x, armor_y, 16, 9);
+            let value = armor - i * 2;
+            if value >= 2 {
+                icon(renderer, x, armor_y, 34, 9);
+            } else if value == 1 {
+                icon(renderer, x, armor_y, 25, 9);
+            }
+        }
+    }
+
+    // Hunger, right aligned.
+    let food = game.player.food.clamp(0, 20);
+    for i in 0..10 {
+        let x = right - 9.0 * scale - i as f32 * 8.0 * scale;
+        icon(renderer, x, hearts_y, 16, 27);
+        let value = food - i * 2;
+        if value >= 2 {
+            icon(renderer, x, hearts_y, 52, 27);
+        } else if value == 1 {
+            icon(renderer, x, hearts_y, 61, 27);
+        }
+    }
+
+    // Experience bar.
+    let bar_y = hotbar_top - 7.0 * scale;
+    if let Some(uv) = game.gui_atlas.sub_rect("icons", 0, 64, 182, 5) {
+        renderer.push_hud_gui_quad(left, bar_y, 182.0 * scale, 5.0 * scale, uv, [255; 4]);
+    }
+    let filled = (182.0 * game.xp_bar.clamp(0.0, 1.0)).max(0.0);
+    if filled > 0.0 {
+        if let Some(uv) = game.gui_atlas.sub_rect("icons", 0, 69, filled.ceil() as u32, 5) {
+            renderer.push_hud_gui_quad(left, bar_y, filled * scale, 5.0 * scale, uv, [255; 4]);
+        }
+    }
+    if game.xp_level > 0 {
+        let text = game.xp_level.to_string();
+        let text_width = renderer.text_width(&text, scale);
+        draw_text_shadowed(
+            renderer,
+            &text,
+            center - text_width * 0.5,
+            hotbar_top - 15.0 * scale,
+            scale,
+            [128, 255, 32, 255],
+        );
+    }
+}

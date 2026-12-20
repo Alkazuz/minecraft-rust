@@ -58,6 +58,9 @@ pub struct Game {
     /// Player inventory slots as the server reports them (window 0, 45 slots).
     pub inventory: Vec<Slot>,
     pub held_slot: i8,
+    /// Experience bar (0..1) and level, from `SetExperience`.
+    pub xp_bar: f32,
+    pub xp_level: i32,
 
     /// The window the player is looking at: their own inventory, a chest, ...
     pub window: Option<Container>,
@@ -112,6 +115,8 @@ impl Game {
             interaction: Interaction::default(),
             inventory: vec![Slot::default(); 45],
             held_slot: 0,
+            xp_bar: 0.0,
+            xp_level: 0,
             window: None,
             pending_clicks: HashMap::new(),
             sounds: Vec::new(),
@@ -185,6 +190,30 @@ impl Game {
     /// UV rectangle of an item sprite (non-block items), if the atlas has it.
     pub fn item_icon_uv(&self, item_id: i16, damage: i16) -> Option<[f32; 4]> {
         self.item_atlas.icon(item_id, damage)
+    }
+
+    /// Armour points from the four armour slots, following the 1.8 values.
+    pub fn armor_points(&self) -> i32 {
+        // Slots 5..8 are helmet, chestplate, leggings, boots.
+        let mut points = 0;
+        for slot in 5..=8 {
+            let Some(item) = self.inventory.get(slot) else { continue };
+            if item.is_empty() {
+                continue;
+            }
+            // 298..317 are the five armour materials, four pieces each.
+            let index = ((item.item_id as i32 - 298).clamp(0, 19) / 4) as usize;
+            // Materials in id order: leather, chainmail, iron, diamond, gold.
+            let base = match index {
+                0 => [1, 3, 2, 1], // helmet, chestplate, leggings, boots
+                1 => [2, 5, 4, 1],
+                2 => [2, 6, 5, 2],
+                3 => [3, 8, 6, 3],
+                _ => [2, 5, 3, 1],
+            };
+            points += base[(slot - 5) as usize];
+        }
+        points.min(20)
     }
 
     /// UV rectangle of a block item icon, for the hotbar and the windows.
@@ -433,6 +462,11 @@ impl Game {
                 self.player.health = health;
                 self.player.food = food;
                 self.player.saturation = saturation;
+            }
+            Clientbound::SetExperience { bar, level, total } => {
+                self.xp_bar = bar.clamp(0.0, 1.0);
+                self.xp_level = level;
+                let _ = total;
             }
             Clientbound::ChangeGameState { reason, value } => {
                 if reason == 7 {
@@ -793,6 +827,54 @@ impl Game {
         let far = (self.view_distance as f64 * 16.0 + 32.0).powi(2);
         entities::emit_entity(&mut vertices, &self.entities, &self.skins, camera, partial_ticks, far);
         vertices
+    }
+
+    /// Geometry of the first-person view model for this frame.
+    ///
+    /// Returns the held block (block atlas), the held item sprite (item atlas)
+    /// and the bare arm, which is drawn with the entity textures.
+    pub fn build_held_item(&self, camera: [f64; 3]) -> (Vec<Vertex>, Vec<Vertex>, Vec<Vertex>) {
+        let mut block = Vec::new();
+        let mut item = Vec::new();
+        let mut arm = Vec::new();
+        let held = self.held_item();
+        let (yaw, pitch) = (self.player.motion.yaw, self.player.motion.pitch);
+        let swing = if self.interaction.swing_ticks > 0 {
+            1.0 - self.interaction.swing_ticks as f32 / 6.0
+        } else {
+            0.0
+        };
+
+        if held.is_empty() {
+            // Empty hand: the player's own arm, from the skin texture.
+            if let Some(skin) = self.skins.get("steve") {
+                let uv = skin.face_rect(44.0, 20.0, 4.0, 12.0);
+                crate::view_model::emit_held_sprite(
+                    &mut arm,
+                    uv,
+                    camera,
+                    yaw + 18.0,
+                    pitch + 22.0,
+                    swing,
+                );
+            }
+        } else if held.item_id < 256 && self.block_is_cube(held.item_id) {
+            let state = ((held.item_id as u16) << 4) | (held.damage as u16 & 0x0F);
+            crate::view_model::emit_held_block(
+                &mut block,
+                &self.atlas,
+                state,
+                camera,
+                yaw,
+                pitch,
+                swing,
+            );
+        } else if let Some(uv) = self.item_icon_uv(held.item_id, held.damage) {
+            crate::view_model::emit_held_sprite(&mut item, uv, camera, yaw, pitch, swing);
+        } else if let Some(uv) = self.block_icon_uv(held.item_id, held.damage) {
+            crate::view_model::emit_held_sprite(&mut item, uv, camera, yaw, pitch, swing);
+        }
+        (block, item, arm)
     }
 
     /// Selection outline around the targeted block.

@@ -166,6 +166,11 @@ pub enum Clientbound {
         food: i32,
         saturation: f32,
     },
+    SetExperience {
+        bar: f32,
+        level: i32,
+        total: i32,
+    },
     Respawn {
         dimension: i32,
         difficulty: u8,
@@ -359,6 +364,11 @@ impl Clientbound {
                 health: r.read_f32()?,
                 food: r.read_varint()?,
                 saturation: r.read_f32()?,
+            },
+            0x1F => Clientbound::SetExperience {
+                bar: r.read_f32()?,
+                level: r.read_varint()?,
+                total: r.read_varint()?,
             },
             0x07 => Clientbound::Respawn {
                 dimension: r.read_i32()?,
