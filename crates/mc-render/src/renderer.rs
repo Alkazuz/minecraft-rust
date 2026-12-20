@@ -110,14 +110,17 @@ pub enum HudTexture {
     Gui = 2,
     /// Item sprites.
     Item = 3,
+    /// Entity textures (skins), used for the player head in the inventory.
+    Entity = 4,
 }
 
 /// Draw order across the HUD pass.
-const HUD_LAYERS: usize = 4;
+const HUD_LAYERS: usize = 5;
 const HUD_DRAW_ORDER: [HudTexture; HUD_LAYERS] = [
     HudTexture::Gui,
     HudTexture::Block,
     HudTexture::Item,
+    HudTexture::Entity,
     HudTexture::Font,
 ];
 
@@ -416,6 +419,7 @@ impl Renderer {
             chunk_bind_group.clone(),
             gui_bind_group,
             item_bind_group,
+            entity_bind_group.clone(),
         ];
 
         // --- pipelines -----------------------------------------------------
@@ -747,6 +751,30 @@ impl Renderer {
             batch.vertices.clear();
             batch.indices.clear();
         }
+    }
+
+    /// Pushes a quad with explicit corner positions and texture coordinates.
+    ///
+    /// Item icons are isometric cubes, so their faces are parallelograms; the
+    /// axis-aligned helpers cannot express them.
+    pub fn push_hud_quad_corners(
+        &mut self,
+        texture: HudTexture,
+        corners: [[f32; 2]; 4],
+        uvs: [[f32; 2]; 4],
+        color: [u8; 4],
+    ) {
+        let batch = &mut self.hud_batches[texture as usize];
+        if (batch.vertices.len() / 4) >= MAX_HUD_QUADS {
+            return;
+        }
+        let base = batch.vertices.len() as u32;
+        for i in 0..4 {
+            batch.vertices.push(HudVertex { pos: corners[i], uv: uvs[i], color });
+        }
+        batch
+            .indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 
     /// Pushes a quad into the batch for `texture`.

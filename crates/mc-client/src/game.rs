@@ -152,6 +152,36 @@ impl Game {
         self.inventory.get(index).cloned().unwrap_or_default()
     }
 
+    /// Top and side UVs of a block, for the isometric icon the interface uses.
+    pub fn block_face_uvs(&self, item_id: i16, damage: i16) -> Option<([f32; 4], [f32; 4])> {
+        if !(1..=197).contains(&item_id) {
+            return None;
+        }
+        let state = ((item_id as u16) << 4) | (damage as u16 & 0x0F);
+        let rects = &self.atlas.face_rects[state as usize];
+        let (top, side) = (rects[0], rects[2]);
+        Some((
+            [top.u0, top.v0, top.u1, top.v1],
+            [side.u0, side.v0, side.u1, side.v1],
+        ))
+    }
+
+    /// Whether a block item should be drawn as a cube rather than a flat face.
+    pub fn block_is_cube(&self, item_id: i16) -> bool {
+        (1..=197).contains(&item_id) && mc_world::block::def(item_id as u16).kind == mc_world::block::Kind::Cube
+    }
+
+    /// UVs of the local player's head faces (front, top, side) for the
+    /// inventory preview.
+    pub fn player_head_faces(&self) -> Option<[[f32; 4]; 3]> {
+        let skin = self.skins.get("steve")?;
+        Some([
+            skin.face_rect(8.0, 8.0, 8.0, 8.0),
+            skin.face_rect(8.0, 0.0, 8.0, 8.0),
+            skin.face_rect(0.0, 8.0, 8.0, 8.0),
+        ])
+    }
+
     /// UV rectangle of an item sprite (non-block items), if the atlas has it.
     pub fn item_icon_uv(&self, item_id: i16, damage: i16) -> Option<[f32; 4]> {
         self.item_atlas.icon(item_id, damage)

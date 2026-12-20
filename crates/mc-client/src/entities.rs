@@ -170,6 +170,13 @@ pub struct Skin {
 }
 
 impl Skin {
+    /// UV rectangle of a region of the skin, in skin pixels.
+    pub fn face_rect(&self, x: f32, y: f32, w: f32, h: f32) -> [f32; 4] {
+        let [u0, v0] = self.uv(x, y);
+        let [u1, v1] = self.uv(x + w, y + h);
+        [u0, v0, u1, v1]
+    }
+
     #[inline]
     fn uv(&self, px: f32, py: f32) -> [f32; 2] {
         [

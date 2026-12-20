@@ -176,12 +176,71 @@ pub fn gui_scale(width: u32, height: u32) -> f32 {
     ((width as f32 / 320.0).min(height as f32 / 240.0)).floor().clamp(1.0, 4.0)
 }
 
+/// Draws a block as the isometric cube the vanilla interface uses: a rhombus
+/// for the top and two parallelograms for the visible sides, each shaded
+/// slightly differently so the block reads as solid.
+fn draw_block_cube(renderer: &mut Renderer, top: [f32; 4], side: [f32; 4], x: f32, y: f32, size: f32) {
+    let p = |fx: f32, fy: f32| [x + fx * size, y + fy * size];
+    let uv = |r: [f32; 4], u: f32, v: f32| [r[0] + (r[2] - r[0]) * u, r[1] + (r[3] - r[1]) * v];
+
+    // Top face: back, right, front, left of the rhombus.
+    let top_color = [255, 255, 255, 255];
+    renderer.push_hud_quad_corners(
+        mc_render::HudTexture::Block,
+        [p(0.5, 0.0), p(1.0, 0.25), p(0.5, 0.5), p(0.0, 0.25)],
+        [uv(top, 0.0, 0.0), uv(top, 1.0, 0.0), uv(top, 1.0, 1.0), uv(top, 0.0, 1.0)],
+        top_color,
+    );
+    // Left face.
+    renderer.push_hud_quad_corners(
+        mc_render::HudTexture::Block,
+        [p(0.0, 0.25), p(0.5, 0.5), p(0.5, 1.0), p(0.0, 0.75)],
+        [uv(side, 0.0, 0.0), uv(side, 1.0, 0.0), uv(side, 1.0, 1.0), uv(side, 0.0, 1.0)],
+        [204, 204, 204, 255],
+    );
+    // Right face.
+    renderer.push_hud_quad_corners(
+        mc_render::HudTexture::Block,
+        [p(0.5, 0.5), p(1.0, 0.25), p(1.0, 0.75), p(0.5, 1.0)],
+        [uv(side, 0.0, 0.0), uv(side, 1.0, 0.0), uv(side, 1.0, 1.0), uv(side, 0.0, 1.0)],
+        [153, 153, 153, 255],
+    );
+}
+
+/// Draws the local player's head as a small cube, for the inventory preview.
+fn draw_player_head(renderer: &mut Renderer, game: &crate::Game, x: f32, y: f32, size: f32) {
+    let Some([front, top, side]) = game.player_head_faces() else { return };
+    let p = |fx: f32, fy: f32| [x + fx * size, y + fy * size];
+    let uv = |r: [f32; 4], u: f32, v: f32| [r[0] + (r[2] - r[0]) * u, r[1] + (r[3] - r[1]) * v];
+
+    // Front face of the head fills the lower half of the cube.
+    renderer.push_hud_quad_corners(
+        mc_render::HudTexture::Entity,
+        [p(0.0, 0.5), p(1.0, 0.5), p(1.0, 1.0), p(0.0, 1.0)],
+        [uv(front, 0.0, 0.0), uv(front, 1.0, 0.0), uv(front, 1.0, 1.0), uv(front, 0.0, 1.0)],
+        [255, 255, 255, 255],
+    );
+    renderer.push_hud_quad_corners(
+        mc_render::HudTexture::Entity,
+        [p(0.0, 0.0), p(1.0, 0.0), p(1.0, 0.5), p(0.0, 0.5)],
+        [uv(top, 0.0, 1.0), uv(top, 1.0, 1.0), uv(top, 1.0, 0.0), uv(top, 0.0, 0.0)],
+        [200, 200, 200, 255],
+    );
+    let _ = side;
+}
+
 /// Draws one item stack icon (block or item) inside a `size` box.
 fn draw_item(renderer: &mut Renderer, game: &crate::Game, item: &Slot, x: f32, y: f32, size: f32) {
     if item.is_empty() {
         return;
     }
     if item.item_id < 256 {
+        if game.block_is_cube(item.item_id) {
+            if let Some((top, side)) = game.block_face_uvs(item.item_id, item.damage) {
+                draw_block_cube(renderer, top, side, x, y, size);
+                return;
+            }
+        }
         if let Some(uv) = game.block_icon_uv(item.item_id, item.damage) {
             renderer.push_hud_block_quad(x, y, size, size, uv, [255, 255, 255, 255]);
             return;
@@ -291,6 +350,11 @@ pub fn draw_container(
         }
     } else if let Some(uv) = game.gui_atlas.sub_rect(sheet, 0, 0, 176, sheet_h) {
         renderer.push_hud_gui_quad(x0, y0, 176.0 * scale, sheet_h as f32 * scale, uv, [255; 4]);
+    }
+
+    // Player preview: vanilla draws the whole model there, we draw the head.
+    if window.kind == crate::container::ContainerKind::Player {
+        draw_player_head(renderer, game, x0 + 38.0 * scale, y0 + 14.0 * scale, 28.0 * scale);
     }
 
     // Title.
