@@ -4,11 +4,28 @@
 pub mod assets;
 pub mod atlas;
 pub mod camera;
+pub mod font;
 pub mod mesher;
 pub mod renderer;
 
 pub use assets::{Assets, Image};
-pub use atlas::Atlas;
+pub use atlas::{Atlas, GuiAtlas, ItemAtlas};
 pub use camera::Camera;
+pub use font::{Font, Glyph};
 pub use mesher::{mesh_section, SectionMesh, Vertex};
-pub use renderer::{HudVertex, Renderer};
+pub use renderer::{HudTexture, HudVertex, Renderer};
+
+/// Converts one sRGB-encoded colour channel to linear space.
+///
+/// The Java client works in gamma space (fixed-function blending, no sRGB
+/// framebuffer), so a face lit at 50% is simply `texel * 0.5`. Our targets and
+/// textures are sRGB, so the same product has to be computed linearly or the
+/// whole world comes out washed out — grey grass instead of green.
+#[inline]
+pub fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}

@@ -1,6 +1,7 @@
 //! Client-side game logic: the fixed 20 Hz tick loop, local player movement,
 //! network session handling and chunk meshing.
 
+pub mod container;
 pub mod entities;
 pub mod game;
 pub mod interaction;
@@ -10,6 +11,7 @@ pub mod player;
 pub mod sound;
 pub mod timer;
 
+pub use container::{Container, ContainerKind};
 pub use entities::{EntityKind, RemoteEntity};
 pub use game::{ConnectionState, Game};
 pub use interaction::Interaction;

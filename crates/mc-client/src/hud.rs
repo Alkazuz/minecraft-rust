@@ -4,6 +4,7 @@
 //! overlay, chat lines and the debug strings look familiar without shipping any
 //! font of our own (the sheet is read from the player's installation).
 
+use mc_proto::packet::Slot;
 use mc_render::Renderer;
 
 /// Glyph cell size in the font sheet, in pixels.
@@ -26,9 +27,9 @@ impl Default for HudTheme {
     }
 }
 
-/// Width in pixels of `text` at `scale`.
-pub fn text_width(text: &str, scale: f32) -> f32 {
-    text.chars().count() as f32 * GLYPH_PX * scale
+/// Width in pixels of `text` at `scale`, from the loaded font's own metrics.
+pub fn text_width(renderer: &Renderer, text: &str, scale: f32) -> f32 {
+    renderer.text_width(text, scale)
 }
 
 /// Draws text at screen pixel coordinates. Returns the advance width.
@@ -40,25 +41,30 @@ pub fn draw_text(
     scale: f32,
     color: [u8; 4],
 ) -> f32 {
-    let (font_w, font_h) = renderer.hud_size();
-    let font_w = font_w as f32;
-    let font_h = font_h as f32;
     let mut pen_x = x;
 
     for ch in text.chars() {
-        if ch != ' ' {
-            let index = (ch as u32).wrapping_sub(32);
-            if index < 256 {
-                let col = (index % 16) as f32;
-                let row = (index / 16) as f32;
-                let u0 = col * GLYPH_PX / font_w;
-                let v0 = row * GLYPH_PX / font_h;
-                let u1 = (col + 1.0) * GLYPH_PX / font_w;
-                let v1 = (row + 1.0) * GLYPH_PX / font_h;
-                renderer.push_hud_quad(pen_x, y, GLYPH_PX * scale, GLYPH_PX * scale, [u0, v0, u1, v1], color);
+        // Glyphs are addressed by character code; codes past the BMP of the
+        // sheet simply advance without drawing.
+        let glyph = renderer.font().and_then(|font| font.glyph(ch as u32)).copied();
+        match glyph {
+            Some(glyph) => {
+                let width = (glyph.u1 - glyph.u0) * renderer.hud_size().0 as f32;
+                let height = (glyph.v1 - glyph.v0) * renderer.hud_size().1 as f32;
+                if ch != ' ' {
+                    renderer.push_hud_quad(
+                        pen_x,
+                        y,
+                        width * scale,
+                        height * scale,
+                        [glyph.u0, glyph.v0, glyph.u1, glyph.v1],
+                        color,
+                    );
+                }
+                pen_x += glyph.advance * scale;
             }
+            None => pen_x += GLYPH_PX * scale,
         }
-        pen_x += GLYPH_PX * scale;
     }
 
     pen_x - x
@@ -131,7 +137,7 @@ pub fn draw_debug(renderer: &mut Renderer, stats: &DebugStats, theme: &HudTheme)
     let padding = 4.0;
     let width = lines
         .iter()
-        .map(|l| text_width(l, scale))
+        .map(|l| renderer.text_width(l, scale))
         .fold(0.0f32, f32::max)
         + padding * 2.0;
     let height = lines.len() as f32 * line_height + padding * 2.0;
@@ -165,46 +171,178 @@ pub fn draw_chat(renderer: &mut Renderer, lines: &[String], height: u32, theme: 
     }
 }
 
-/// Hotbar: nine slots, the selected one framed, block items drawn with their
-/// own texture from the block atlas.
-pub fn draw_hotbar(renderer: &mut Renderer, game: &crate::Game, width: u32, height: u32) {
-    const SLOTS: i32 = 9;
-    let scale = 2.0;
-    let slot = 20.0 * scale;
-    let gap = 2.0;
-    let total = SLOTS as f32 * (slot + gap) - gap;
-    let x0 = (width as f32 - total) * 0.5;
-    let y0 = height as f32 - slot - 8.0;
+/// Interface scale, following vanilla's automatic GUI scale.
+pub fn gui_scale(width: u32, height: u32) -> f32 {
+    ((width as f32 / 320.0).min(height as f32 / 240.0)).floor().clamp(1.0, 4.0)
+}
 
-    for index in 0..SLOTS {
-        let x = x0 + index as f32 * (slot + gap);
-        let selected = index == game.held_slot as i32;
-
-        renderer.push_hud_rect(x, y0, slot, slot, [0, 0, 0, 120]);
-        if selected {
-            // Frame around the active slot.
-            renderer.push_hud_rect(x - 2.0, y0 - 2.0, slot + 4.0, 2.0, [255, 255, 255, 200]);
-            renderer.push_hud_rect(x - 2.0, y0 + slot, slot + 4.0, 2.0, [255, 255, 255, 200]);
-            renderer.push_hud_rect(x - 2.0, y0, 2.0, slot, [255, 255, 255, 200]);
-            renderer.push_hud_rect(x + slot, y0, 2.0, slot, [255, 255, 255, 200]);
-        }
-
-        let item_slot = 36 + index as usize;
-        if let Some(item) = game.inventory.get(item_slot) {
-            if !item.is_empty() {
-                if let Some(uv) = game.block_icon_uv(item.item_id) {
-                    renderer.push_hud_block_quad(
-                        x + 2.0,
-                        y0 + 2.0,
-                        slot - 4.0,
-                        slot - 4.0,
-                        uv,
-                        [255, 255, 255, 255],
-                    );
-                }
-            }
+/// Draws one item stack icon (block or item) inside a `size` box.
+fn draw_item(renderer: &mut Renderer, game: &crate::Game, item: &Slot, x: f32, y: f32, size: f32) {
+    if item.is_empty() {
+        return;
+    }
+    if item.item_id < 256 {
+        if let Some(uv) = game.block_icon_uv(item.item_id) {
+            renderer.push_hud_block_quad(x, y, size, size, uv, [255, 255, 255, 255]);
+            return;
         }
     }
+    if let Some(uv) = game.item_icon_uv(item.item_id, item.damage) {
+        renderer.push_hud_item_quad(x, y, size, size, uv, [255, 255, 255, 255]);
+    }
+}
+
+/// Draws the stack count in the bottom-right corner of a slot.
+fn draw_count(renderer: &mut Renderer, item: &Slot, x: f32, y: f32, size: f32, scale: f32) {
+    if item.is_empty() || item.count <= 1 {
+        return;
+    }
+    let text = item.count.to_string();
+    let width = renderer.text_width(&text, scale);
+    draw_text_shadowed(
+        renderer,
+        &text,
+        x + size - width,
+        y + size - 7.0 * scale,
+        scale,
+        [255, 255, 255, 255],
+    );
+}
+
+/// Hotbar: nine slots from the vanilla widgets sheet, with item icons and
+/// stack counts.
+pub fn draw_hotbar(renderer: &mut Renderer, game: &crate::Game, width: u32, height: u32) {
+    let scale = gui_scale(width, height);
+    let unit = 20.0 * scale;
+    let total = 182.0 * scale;
+    let x0 = ((width as f32 - total) * 0.5).floor();
+    let y0 = (height as f32 - 22.0 * scale).floor();
+
+    if let Some(uv) = game.gui_atlas.sub_rect("widgets", 0, 0, 182, 22) {
+        renderer.push_hud_gui_quad(x0, y0, total, 22.0 * scale, uv, [255, 255, 255, 255]);
+    }
+
+    for index in 0..9usize {
+        let x = x0 + (1.0 + index as f32 * 20.0) * scale;
+        let y = y0 + scale;
+        if let Some(item) = game.inventory.get(36 + index) {
+            draw_item(renderer, game, item, x, y, 16.0 * scale);
+            draw_count(renderer, item, x, y, 16.0 * scale, scale);
+        }
+    }
+
+    // Selection frame last, so it sits on top of the icons.
+    if let Some(uv) = game.gui_atlas.sub_rect("widgets", 0, 22, 24, 24) {
+        let x = x0 + (game.held_slot.clamp(0, 8) as f32 * 20.0 - 1.0) * scale;
+        renderer.push_hud_gui_quad(x, y0 - scale, 24.0 * scale, 24.0 * scale, uv, [255, 255, 255, 255]);
+    }
+    let _ = unit;
+}
+
+/// Draws the open container window (inventory, chest, crafting table...).
+///
+/// `mouse` is the cursor in screen pixels; the hovered slot is highlighted and
+/// the cursor stack is drawn under the pointer.
+pub fn draw_container(
+    renderer: &mut Renderer,
+    game: &crate::Game,
+    width: u32,
+    height: u32,
+    mouse: Option<(f32, f32)>,
+    theme: &HudTheme,
+) {
+    let Some(window) = game.window.as_ref() else { return };
+    let scale = gui_scale(width, height);
+    let layout = window.layout();
+    let gui_w = layout.width * scale;
+    let gui_h = layout.height * scale;
+    let x0 = ((width as f32 - gui_w) * 0.5).floor();
+    let y0 = ((height as f32 - gui_h) * 0.5).floor();
+
+    // Background: darken the world, then the container sheet. Both go in the
+    // GUI batch so icons and text stay on top of them.
+    renderer.push_hud_rect_tex(
+        mc_render::HudTexture::Gui,
+        0.0,
+        0.0,
+        width as f32,
+        height as f32,
+        [0, 0, 0, 160],
+    );
+
+    let (sheet, sheet_h) = window.kind.background();
+    if let crate::container::ContainerKind::Chest { rows } = window.kind {
+        // Chests use the 6-row sheet cut into a top and a bottom half.
+        let top_h = rows as u32 * 18 + 17;
+        if let Some(uv) = game.gui_atlas.sub_rect(sheet, 0, 0, 176, top_h) {
+            renderer.push_hud_gui_quad(x0, y0, 176.0 * scale, top_h as f32 * scale, uv, [255; 4]);
+        }
+        let bottom_y = y0 + top_h as f32 * scale;
+        let bottom_h = 222 - 126;
+        if let Some(uv) = game.gui_atlas.sub_rect(sheet, 0, 126, 176, bottom_h) {
+            renderer.push_hud_gui_quad(
+                x0,
+                bottom_y,
+                176.0 * scale,
+                bottom_h as f32 * scale,
+                uv,
+                [255; 4],
+            );
+        }
+    } else if let Some(uv) = game.gui_atlas.sub_rect(sheet, 0, 0, 176, sheet_h) {
+        renderer.push_hud_gui_quad(x0, y0, 176.0 * scale, sheet_h as f32 * scale, uv, [255; 4]);
+    }
+
+    // Title.
+    draw_text_shadowed(
+        renderer,
+        &window.title,
+        x0 + 8.0 * scale,
+        y0 + 6.0 * scale,
+        scale,
+        [64, 64, 64, 255],
+    );
+
+    // Slots: hover highlight, then the stack.
+    let mut hovered = None;
+    for &(index, sx, sy) in &layout.slots {
+        let px = x0 + sx * scale;
+        let py = y0 + sy * scale;
+        let size = 16.0 * scale;
+
+        if let Some((mx, my)) = mouse {
+            if mx >= px && mx < px + size && my >= py && my < py + size {
+                hovered = Some(index);
+            }
+        }
+        if let Some(item) = window.slots.get(index) {
+            draw_item(renderer, game, item, px, py, size);
+            draw_count(renderer, item, px, py, size, scale);
+        }
+    }
+
+    if let Some(index) = hovered {
+        if let Some(&(_, sx, sy)) = layout.slots.iter().find(|(i, _, _)| *i == index) {
+            renderer.push_hud_rect_tex(
+                mc_render::HudTexture::Gui,
+                x0 + sx * scale - scale,
+                y0 + sy * scale - scale,
+                18.0 * scale,
+                18.0 * scale,
+                [255, 255, 255, 90],
+            );
+        }
+    }
+
+    // The stack carried by the cursor.
+    if !window.cursor.is_empty() {
+        if let Some((mx, my)) = mouse {
+            draw_item(renderer, game, &window.cursor, mx - 8.0 * scale, my - 8.0 * scale, 16.0 * scale);
+            draw_count(renderer, &window.cursor, mx - 8.0 * scale, my - 8.0 * scale, 16.0 * scale, scale);
+        }
+    }
+
+    let _ = theme;
 }
 
 /// Chat input line at the bottom of the screen.
@@ -220,4 +358,27 @@ pub fn draw_chat_input(
     renderer.push_hud_rect(0.0, y - 4.0, width as f32, GLYPH_PX * scale + 8.0, [0, 0, 0, 160]);
     let text = format!("> {input}_");
     draw_text_shadowed(renderer, &text, 4.0, y, scale, [255, 255, 255, 255]);
+}
+
+/// Slot index under the cursor, if the pointer is over one.
+pub fn slot_under_mouse(
+    game: &crate::Game,
+    width: u32,
+    height: u32,
+    mouse: (f32, f32),
+) -> Option<usize> {
+    let window = game.window.as_ref()?;
+    let scale = gui_scale(width, height);
+    let layout = window.layout();
+    let x0 = ((width as f32 - layout.width * scale) * 0.5).floor();
+    let y0 = ((height as f32 - layout.height * scale) * 0.5).floor();
+    let size = 16.0 * scale;
+    for &(index, sx, sy) in &layout.slots {
+        let px = x0 + sx * scale;
+        let py = y0 + sy * scale;
+        if mouse.0 >= px && mouse.0 < px + size && mouse.1 >= py && mouse.1 < py + size {
+            return Some(index);
+        }
+    }
+    None
 }

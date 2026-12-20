@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use mc_client::hud::{self, DebugStats, HudTheme};
+use mc_client::container::SLOT_OUTSIDE;
 use mc_client::{ConnectionState, Game, SoundEngine, Timer};
 use mc_proto::net;
 use mc_render::assets::Assets;
@@ -75,6 +76,16 @@ struct State {
 
     /// `Some` while the chat line is open for typing.
     chat_input: Option<String>,
+    /// Cursor position in window pixels, for the container interface.
+    mouse: (f32, f32),
+    /// Set once `--screenshot` has been written.
+    captured: bool,
+    /// Time since the window title and the memory counter were refreshed.
+    title_ms: f32,
+    cached_rss_mb: f32,
+    frame_count: u64,
+    screenshot: Option<std::path::PathBuf>,
+    screenshot_delay: f32,
     sound: SoundEngine,
 }
 
@@ -100,6 +111,17 @@ impl ApplicationHandler for App {
         let assets = Assets::new(&self.args.assets_dir, &self.args.resource_packs);
         let atlas = Arc::new(atlas::build(&assets, &[]));
         let entity_atlas = atlas::build_entity_atlas(&assets);
+        let gui_atlas = atlas::build_gui_atlas(&assets);
+        let item_atlas = atlas::build_item_atlas(&assets);
+        log::info!(
+            "gui atlas {}x{} ({} sheets), item atlas {}x{} ({} sprites)",
+            gui_atlas.width,
+            gui_atlas.height,
+            gui_atlas.rects.len(),
+            item_atlas.width,
+            item_atlas.height,
+            item_atlas.rects.len()
+        );
         log::info!(
             "atlas {}x{} ({} px cells, {} animated), entity atlas {}x{}",
             atlas.width,
@@ -122,15 +144,23 @@ impl ApplicationHandler for App {
             window.inner_size().height,
             &atlas,
             &entity_atlas,
+            &gui_atlas,
+            &item_atlas,
             font,
         );
 
         let mut game = Game::new(
             atlas,
             &entity_atlas.rects,
+            Arc::new(gui_atlas),
+            Arc::new(item_atlas),
             self.args.view_distance,
             self.args.mesh_threads,
         );
+
+        if self.args.open_inventory {
+            game.open_player_inventory();
+        }
 
         if let Some((host, port)) = &self.args.server {
             let (tx, rx) = channel();
@@ -161,6 +191,13 @@ impl ApplicationHandler for App {
             frame_started: Instant::now(),
             reported_meshes: false,
             chat_input: None,
+            mouse: (0.0, 0.0),
+            captured: false,
+            title_ms: 0.0,
+            cached_rss_mb: 0.0,
+            frame_count: 0,
+            screenshot: self.args.screenshot.clone(),
+            screenshot_delay: self.args.screenshot_delay,
             sound,
         };
         state.grab_mouse(true);
@@ -191,8 +228,24 @@ impl ApplicationHandler for App {
                 }
                 state.apply_input();
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                state.mouse = (position.x as f32, position.y as f32);
+            }
             WindowEvent::MouseInput { state: button_state, button, .. } => {
                 let pressed = button_state == ElementState::Pressed;
+                if state.game.window_open() {
+                    if !pressed {
+                        return;
+                    }
+                    let button_id: i8 = match button {
+                        MouseButton::Left => 0,
+                        MouseButton::Right => 1,
+                        MouseButton::Middle => 2,
+                        _ => return,
+                    };
+                    state.click_in_window(button_id);
+                    return;
+                }
                 match button {
                     MouseButton::Left => state.game.attack = pressed,
                     MouseButton::Right => state.game.use_item = pressed,
@@ -244,9 +297,11 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(state) = self.state.as_ref() {
-            state.window.request_redraw();
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(state) = self.state.as_ref() else { return };
+        state.window.request_redraw();
+        if state.captured {
+            event_loop.exit();
         }
     }
 }
@@ -294,11 +349,42 @@ impl State {
         }
 
         let PhysicalKey::Code(code) = physical else { return };
+
+        // While a container is open the keyboard drives that window.
+        if self.game.window_open() {
+            match code {
+                KeyCode::KeyE | KeyCode::Escape => {
+                    self.game.close_window();
+                    self.grab_mouse(true);
+                }
+                KeyCode::Digit1 => self.swap_hovered(0),
+                KeyCode::Digit2 => self.swap_hovered(1),
+                KeyCode::Digit3 => self.swap_hovered(2),
+                KeyCode::Digit4 => self.swap_hovered(3),
+                KeyCode::Digit5 => self.swap_hovered(4),
+                KeyCode::Digit6 => self.swap_hovered(5),
+                KeyCode::Digit7 => self.swap_hovered(6),
+                KeyCode::Digit8 => self.swap_hovered(7),
+                KeyCode::Digit9 => self.swap_hovered(8),
+                KeyCode::KeyQ => {
+                    let all = self.keys.contains(&KeyCode::ControlLeft);
+                    self.game.drop_from_window(all);
+                }
+                KeyCode::F3 => self.show_debug = !self.show_debug,
+                _ => {}
+            }
+            return;
+        }
+
         match code {
             KeyCode::Escape => {
                 if self.grabbed {
                     self.grab_mouse(false);
                 }
+            }
+            KeyCode::KeyE => {
+                self.game.open_player_inventory();
+                self.grab_mouse(false);
             }
             KeyCode::F3 => self.show_debug = !self.show_debug,
             KeyCode::F11 => {
@@ -340,8 +426,27 @@ impl State {
         }
     }
 
+    /// Routes a click to the open window using the cursor position.
+    fn click_in_window(&mut self, button: i8) {
+        let (width, height) = (self.renderer.config.width, self.renderer.config.height);
+        let slot = hud::slot_under_mouse(&self.game, width, height, self.mouse)
+            .map(|index| index as i16)
+            .unwrap_or(SLOT_OUTSIDE);
+        let shift = self.keys.contains(&KeyCode::ShiftLeft);
+        let mode = if shift && slot != SLOT_OUTSIDE { 1 } else { 0 };
+        self.game.click_slot(slot, button, mode);
+    }
+
+    /// Number keys inside a window swap the hovered stack with the hotbar.
+    fn swap_hovered(&mut self, hotbar: i8) {
+        let (width, height) = (self.renderer.config.width, self.renderer.config.height);
+        if let Some(slot) = hud::slot_under_mouse(&self.game, width, height, self.mouse) {
+            self.game.swap_with_hotbar(slot as i16, hotbar);
+        }
+    }
+
     fn apply_input(&mut self) {
-        if self.chat_input.is_some() {
+        if self.chat_input.is_some() || self.game.window_open() {
             let input = &mut self.game.player.input;
             input.forward = false;
             input.back = false;
@@ -370,14 +475,19 @@ impl State {
         self.frame_started = now;
         self.fps_counter.frame(frame_ms);
 
+        let t_start = Instant::now();
+
         self.timer.update();
         let ticks = self.timer.elapsed_ticks.min(10);
         for _ in 0..ticks {
             self.game.tick();
         }
+        let t_tick = Instant::now();
 
         self.game.poll_network();
+        let t_net = Instant::now();
         self.game.update_meshes(&mut self.renderer);
+        let t_mesh = Instant::now();
 
         // Sound events queued by this tick's interaction and movement.
         for (path, volume) in std::mem::take(&mut self.game.sounds) {
@@ -416,8 +526,19 @@ impl State {
 
         let (width, height) = (self.renderer.config.width, self.renderer.config.height);
         self.renderer.begin_hud();
-        hud::draw_crosshair(&mut self.renderer, width, height);
-        hud::draw_hotbar(&mut self.renderer, &self.game, width, height);
+        if self.game.window_open() {
+            hud::draw_container(
+                &mut self.renderer,
+                &self.game,
+                width,
+                height,
+                Some(self.mouse),
+                &self.theme,
+            );
+        } else {
+            hud::draw_crosshair(&mut self.renderer, width, height);
+            hud::draw_hotbar(&mut self.renderer, &self.game, width, height);
+        }
 
         if self.show_debug {
             let stats = DebugStats {
@@ -433,7 +554,7 @@ impl State {
                 sections_queued: self.game.meshes.in_flight(),
                 gpu_bytes: self.renderer.gpu_bytes,
                 chunk_bytes: self.game.world.chunk_bytes(),
-                rss_mb: perf::resident_mb(),
+                rss_mb: self.cached_rss_mb,
                 packet_count: self.game.entities.len() as u64,
                 tick: self.game.tick_count,
                 view_distance: self.game.view_distance,
@@ -455,10 +576,11 @@ impl State {
         if let Some(reason) = &self.game.disconnect_reason {
             if self.game.state == ConnectionState::Disconnected {
                 let text = format!("Disconnected: {reason}");
+                let text_w = self.renderer.text_width(&text, 2.0);
                 hud::draw_text_shadowed(
                     &mut self.renderer,
                     &text,
-                    width as f32 * 0.5 - hud::text_width(&text, 2.0) * 0.5,
+                    width as f32 * 0.5 - text_w * 0.5,
                     40.0,
                     2.0,
                     [255, 96, 96, 255],
@@ -466,14 +588,59 @@ impl State {
             }
         }
 
-        let sky = self.game.sky_color();
-        self.renderer.render(&self.camera, sky, self.game.sky_light);
+        let t_geom = Instant::now();
 
-        self.window.set_title(&format!(
-            "RustCraft 1.8.8 — {} fps — {} chunks — {} entities",
-            self.fps_counter.fps(),
-            self.game.world.chunk_count(),
-            self.game.entities.len()
-        ));
+        let sky = self.game.sky_color();
+
+        if let Some(path) = self.screenshot.clone() {
+            if !self.captured && self.fps_counter.elapsed_ms() >= self.screenshot_delay * 1000.0 {
+                self.captured = true;
+                match self.renderer.capture(&path, &self.camera, sky, self.game.sky_light) {
+                    Ok(()) => log::info!(
+                        "screenshot: {} ({} chunks, {} sections on the GPU, {} fps)",
+                        path.display(),
+                        self.game.world.chunk_count(),
+                        self.renderer.mesh_count(),
+                        self.fps_counter.fps()
+                    ),
+                    Err(e) => log::error!("screenshot failed: {e}"),
+                }
+            }
+        }
+
+        let t_hud = Instant::now();
+        self.renderer.render(&self.camera, sky, self.game.sky_light);
+        let t_draw = Instant::now();
+
+        if log::log_enabled!(log::Level::Debug) && (self.frame_count < 40 || self.frame_count % 30 == 0) {
+            let ms = |a: Instant, b: Instant| b.saturating_duration_since(a).as_secs_f32() * 1000.0;
+            log::debug!(
+                "frame {frame_ms:.1} ms | tick {:.2} | net {:.2} | mesh {:.2} | geom {:.2} | hud {:.2} | draw {:.2}",
+                ms(t_start, t_tick),
+                ms(t_tick, t_net),
+                ms(t_net, t_mesh),
+                ms(t_mesh, t_geom),
+                ms(t_geom, t_hud),
+                ms(t_hud, t_draw)
+            );
+        }
+        self.frame_count += 1;
+        if log::log_enabled!(log::Level::Debug) {
+            log::debug!("  frame start gap {:.1} ms", frame_ms);
+        }
+
+        // Win32 title changes and process-memory queries are syscalls: doing
+        // them every frame costs more than drawing the world at 1000 fps.
+        self.title_ms += frame_ms;
+        if self.title_ms >= 250.0 {
+            self.title_ms = 0.0;
+            self.cached_rss_mb = perf::resident_mb();
+            self.window.set_title(&format!(
+                "RustCraft 1.8.8 — {} fps — {} chunks — {} entities",
+                self.fps_counter.fps(),
+                self.game.world.chunk_count(),
+                self.game.entities.len()
+            ));
+        }
     }
 }

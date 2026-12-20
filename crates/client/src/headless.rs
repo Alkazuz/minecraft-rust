@@ -32,7 +32,16 @@ pub fn run(
         assets.pack_names().len()
     );
 
-    let mut game = Game::new(atlas, &entity_atlas.rects, view_distance, 2);
+    let gui_atlas = std::sync::Arc::new(atlas::build_gui_atlas(&assets));
+    let item_atlas = std::sync::Arc::new(atlas::build_item_atlas(&assets));
+    let mut game = Game::new(
+        atlas,
+        &entity_atlas.rects,
+        gui_atlas,
+        item_atlas,
+        view_distance,
+        2,
+    );
     let (tx, rx) = channel();
     let handle = net::spawn(server.0.clone(), server.1, username.clone(), false, tx);
     game.connect(server.0.clone(), server.1, username, rx, handle);

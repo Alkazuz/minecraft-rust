@@ -13,6 +13,12 @@ pub struct Args {
     /// Run without a window for this many seconds (0 = interactive).
     pub headless: f32,
     pub auto_walk: bool,
+    /// Write one rendered frame to this PNG and exit (0 = interactive).
+    pub screenshot: Option<PathBuf>,
+    /// Seconds to let the world load before the screenshot is taken.
+    pub screenshot_delay: f32,
+    /// Opens the player inventory at start (used to check the GUI).
+    pub open_inventory: bool,
 }
 
 impl Default for Args {
@@ -29,6 +35,9 @@ impl Default for Args {
                 .unwrap_or(2),
             headless: 0.0,
             auto_walk: false,
+            screenshot: None,
+            screenshot_delay: 8.0,
+            open_inventory: false,
         }
     }
 }
@@ -75,6 +84,19 @@ impl Args {
                     args.headless = value.parse().unwrap_or(10.0);
                 }
                 "--auto-walk" => args.auto_walk = true,
+                "--open-inventory" => args.open_inventory = true,
+                "--screenshot" => {
+                    let path = it
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("--screenshot needs a path"))?;
+                    args.screenshot = Some(PathBuf::from(path));
+                }
+                "--screenshot-delay" => {
+                    let value = it
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("--screenshot-delay needs seconds"))?;
+                    args.screenshot_delay = value.parse::<f32>().unwrap_or(8.0).clamp(0.0, 120.0);
+                }
                 "--help" | "-h" => {
                     println!("{}", HELP);
                     std::process::exit(0);
@@ -151,6 +173,9 @@ OPTIONS:
         --mesh-threads <n>          Chunk meshing worker threads
         --headless <seconds>        Run without a window (protocol/movement test)
         --auto-walk                 Hold the forward key (useful with --headless)
+        --screenshot <path>         Render one frame to a PNG and exit
+        --screenshot-delay <secs>   Wait this long before the screenshot (default 8)
+        --open-inventory            Show the player inventory on start
 
 KEYS:
     WASD move · Space jump · Shift sneak/sprint · F3 debug · F1 text size

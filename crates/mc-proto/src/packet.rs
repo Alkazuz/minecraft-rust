@@ -288,6 +288,26 @@ pub enum Clientbound {
         slot: i16,
         item: Slot,
     },
+    OpenWindow {
+        window_id: u8,
+        inventory_type: u8,
+        title: String,
+        slot_count: u8,
+        entity_id: i32,
+    },
+    CloseWindow {
+        window_id: i8,
+    },
+    WindowProperty {
+        window_id: i8,
+        property: i16,
+        value: i16,
+    },
+    ConfirmTransaction {
+        window_id: i8,
+        action_id: i16,
+        accepted: bool,
+    },
     WindowItems {
         window_id: i8,
         items: Vec<Slot>,
@@ -515,6 +535,16 @@ impl Clientbound {
                 reason: r.read_u8()?,
                 value: r.read_f32()?,
             },
+            0x2D => {
+                let window_id = r.read_u8()?;
+                let inventory_type = r.read_u8()?;
+                let title = r.read_string(32767)?;
+                let slot_count = r.read_u8()?;
+                // Only horse windows carry an entity id.
+                let entity_id = if inventory_type == 11 { r.read_i32()? } else { 0 };
+                Clientbound::OpenWindow { window_id, inventory_type, title, slot_count, entity_id }
+            }
+            0x2E => Clientbound::CloseWindow { window_id: r.read_i8()? },
             0x2F => {
                 let window_id = r.read_i8()?;
                 let slot = r.read_i16()?;
@@ -530,6 +560,16 @@ impl Clientbound {
                 }
                 Clientbound::WindowItems { window_id, items }
             }
+            0x31 => Clientbound::WindowProperty {
+                window_id: r.read_i8()?,
+                property: r.read_i16()?,
+                value: r.read_i16()?,
+            },
+            0x32 => Clientbound::ConfirmTransaction {
+                window_id: r.read_i8()?,
+                action_id: r.read_i16()?,
+                accepted: r.read_bool()?,
+            },
             0x40 => Clientbound::Disconnect(r.read_string(32767)?),
             other => Clientbound::Unknown { id: other, payload: r.read_rest().to_vec() },
         })
@@ -632,6 +672,24 @@ pub enum Serverbound {
     PluginMessage {
         channel: String,
         data: Vec<u8>,
+    },
+    ClickWindow {
+        window_id: i8,
+        slot: i16,
+        button: i8,
+        action_number: i16,
+        mode: i8,
+        clicked_item: Slot,
+    },
+    CloseWindow(i8),
+    ConfirmTransaction {
+        window_id: i8,
+        action_number: i16,
+        accepted: bool,
+    },
+    CreativeInventoryAction {
+        slot: i16,
+        clicked_item: Slot,
     },
 }
 
@@ -739,6 +797,30 @@ impl Serverbound {
                 w.write_varint(0x17);
                 w.write_string(channel);
                 w.write_bytes(data);
+            }
+            Serverbound::ClickWindow { window_id, slot, button, action_number, mode, clicked_item } => {
+                w.write_varint(0x0E);
+                w.write_i8(*window_id);
+                w.write_i16(*slot);
+                w.write_i8(*button);
+                w.write_i16(*action_number);
+                w.write_i8(*mode);
+                write_slot(&mut w, clicked_item);
+            }
+            Serverbound::CloseWindow(window_id) => {
+                w.write_varint(0x0D);
+                w.write_i8(*window_id);
+            }
+            Serverbound::ConfirmTransaction { window_id, action_number, accepted } => {
+                w.write_varint(0x0F);
+                w.write_i8(*window_id);
+                w.write_i16(*action_number);
+                w.write_bool(*accepted);
+            }
+            Serverbound::CreativeInventoryAction { slot, clicked_item } => {
+                w.write_varint(0x10);
+                w.write_i16(*slot);
+                write_slot(&mut w, clicked_item);
             }
         }
         out.extend_from_slice(&w.buf);

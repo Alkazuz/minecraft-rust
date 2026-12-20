@@ -57,7 +57,6 @@ pub struct Renderer {
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
     chunk_bind_group: wgpu::BindGroup,
-    hud_bind_group: wgpu::BindGroup,
     first_frame: bool,
     /// Entity texture atlas and its bind group (same pipeline, other texture).
     #[allow(dead_code)]
@@ -70,36 +69,64 @@ pub struct Renderer {
     entity_capacity: u64,
     /// Selection-outline geometry, drawn with the block atlas' white cell.
     outline_vertices: Vec<Vertex>,
-    /// HUD quads that sample the block atlas (hotbar item icons).
-    hud_block_vertices: Vec<HudVertex>,
-    hud_block_indices: Vec<u32>,
-    hud_block_vertex_buffer: wgpu::Buffer,
-    hud_block_index_buffer: wgpu::Buffer,
-    /// Kept alive for the lifetime of `hud_bind_group`.
+    /// Bitmap font metrics, built from the player's own font sheet.
+    font: Option<crate::font::Font>,
+    /// One batch per HUD texture, drawn back to front.
+    hud_batches: [HudBatch; HUD_LAYERS],
+    hud_bind_groups: [wgpu::BindGroup; HUD_LAYERS],
+    /// Kept alive for the lifetime of the bind groups.
     #[allow(dead_code)]
     hud_texture: wgpu::Texture,
+    #[allow(dead_code)]
+    gui_texture: wgpu::Texture,
+    #[allow(dead_code)]
+    item_texture: wgpu::Texture,
     hud_size: (u32, u32),
 
     atlas_texture: wgpu::Texture,
     depth_view: wgpu::TextureView,
 
     meshes: HashMap<(i32, i32, u8), GpuMesh>,
-    hud_vertices: Vec<HudVertex>,
-    hud_indices: Vec<u32>,
-    hud_vertex_buffer: wgpu::Buffer,
-    hud_index_buffer: wgpu::Buffer,
-    /// Vertex budget of the HUD buffers, in vertices.
-    #[allow(dead_code)]
-    hud_capacity: u64,
 
     /// Animated block textures (frames live CPU-side, uploaded as they change).
     animated: Vec<crate::atlas::AnimatedTexture>,
     pub atlas_cell: u32,
     /// GPU bytes in use by chunk geometry.
     pub gpu_bytes: u64,
+    /// Adapter name and backend, shown in the debug overlay and the log.
+    pub adapter_info: String,
 }
 
 const MAX_HUD_QUADS: usize = 4096;
+
+/// Which texture a HUD quad samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudTexture {
+    /// The bitmap font sheet (smallest index: plain quads live here too).
+    Font = 0,
+    /// The block texture atlas (block item icons).
+    Block = 1,
+    /// Container backgrounds and GUI chrome.
+    Gui = 2,
+    /// Item sprites.
+    Item = 3,
+}
+
+/// Draw order across the HUD pass.
+const HUD_LAYERS: usize = 4;
+const HUD_DRAW_ORDER: [HudTexture; HUD_LAYERS] = [
+    HudTexture::Gui,
+    HudTexture::Block,
+    HudTexture::Item,
+    HudTexture::Font,
+];
+
+struct HudBatch {
+    vertices: Vec<HudVertex>,
+    indices: Vec<u32>,
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+}
 
 impl Renderer {
     pub fn new(
@@ -109,6 +136,8 @@ impl Renderer {
         height: u32,
         atlas: &Atlas,
         entity_atlas: &crate::atlas::EntityAtlas,
+        gui_atlas: &crate::atlas::GuiAtlas,
+        item_atlas: &crate::atlas::ItemAtlas,
         hud_image: Option<crate::assets::Image>,
     ) -> Self {
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -118,6 +147,13 @@ impl Renderer {
             apply_limit_buckets: false,
         }))
         .expect("no suitable GPU adapter");
+
+        let info = adapter.get_info();
+        let adapter_info = format!(
+            "{} ({:?}, {:?})",
+            info.name, info.backend, info.device_type
+        );
+        log::info!("gpu adapter: {adapter_info}");
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("mc-device"),
@@ -191,6 +227,7 @@ impl Renderer {
         let atlas_view = atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         // --- HUD texture ---------------------------------------------------
+        let font = hud_image.as_ref().map(crate::font::Font::build);
         let (hud_w, hud_h, hud_pixels) = match &hud_image {
             Some(img) => (img.width.max(1), img.height.max(1), img.pixels.clone()),
             None => (1, 1, vec![255, 255, 255, 255]),
@@ -259,6 +296,40 @@ impl Renderer {
             },
         );
         let entity_view = entity_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // --- GUI and item atlases ------------------------------------------
+        let upload = |label: &str, width: u32, height: u32, pixels: &[u8]| {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: Some(height),
+                },
+                wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            );
+            texture
+        };
+        let gui_texture = upload("gui-atlas", gui_atlas.width, gui_atlas.height, &gui_atlas.pixels);
+        let item_texture =
+            upload("item-atlas", item_atlas.width, item_atlas.height, &item_atlas.pixels);
 
         // --- bind groups ---------------------------------------------------
         let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -335,6 +406,17 @@ impl Renderer {
         let chunk_bind_group = make_bind_group(&atlas_view, "chunk-bg");
         let hud_bind_group = make_bind_group(&hud_view, "hud-bg");
         let entity_bind_group = make_bind_group(&entity_view, "entity-bg");
+        let gui_view = gui_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let gui_bind_group = make_bind_group(&gui_view, "gui-bg");
+        let item_view = item_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let item_bind_group = make_bind_group(&item_view, "item-bg");
+
+        let hud_bind_groups = [
+            hud_bind_group,
+            chunk_bind_group.clone(),
+            gui_bind_group,
+            item_bind_group,
+        ];
 
         // --- pipelines -----------------------------------------------------
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -478,30 +560,23 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
-        let hud_capacity = (MAX_HUD_QUADS * 4) as u64;
-        let hud_block_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("hud-block-vertices"),
-            size: hud_capacity * std::mem::size_of::<HudVertex>() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let hud_block_index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("hud-block-indices"),
-            size: hud_capacity * 4,
-            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let hud_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("hud-vertices"),
-            size: hud_capacity * std::mem::size_of::<HudVertex>() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let hud_index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("hud-indices"),
-            size: hud_capacity * 4,
-            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        // Every batch gets room for MAX_HUD_QUADS quads: four vertices and
+        // six indices each.
+        let hud_batches = std::array::from_fn(|index| {
+            let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("hud-vertices"),
+                size: (MAX_HUD_QUADS * 4 * std::mem::size_of::<HudVertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("hud-indices"),
+                size: (MAX_HUD_QUADS * 6 * 4) as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let _ = index;
+            HudBatch { vertices: Vec::new(), indices: Vec::new(), vertex_buffer, index_buffer }
         });
 
         Self {
@@ -514,17 +589,16 @@ impl Renderer {
             camera_buffer,
             camera_bind_group: chunk_bind_group.clone(),
             chunk_bind_group,
-            hud_bind_group,
+            hud_bind_groups,
             hud_texture,
             hud_size: (hud_w, hud_h),
+            font,
             atlas_texture,
             depth_view,
             meshes: HashMap::new(),
-            hud_vertices: Vec::new(),
-            hud_indices: Vec::new(),
-            hud_vertex_buffer,
-            hud_index_buffer,
-            hud_capacity,
+            hud_batches,
+            gui_texture,
+            item_texture,
             first_frame: true,
             entity_texture,
             entity_bind_group,
@@ -532,13 +606,10 @@ impl Renderer {
             entity_buffer,
             entity_capacity: 65536,
             outline_vertices: Vec::new(),
-            hud_block_vertices: Vec::new(),
-            hud_block_indices: Vec::new(),
-            hud_block_vertex_buffer,
-            hud_block_index_buffer,
             animated: atlas.animated.clone(),
             atlas_cell: atlas.cell,
             gpu_bytes: 0,
+            adapter_info,
         }
     }
 
@@ -554,6 +625,19 @@ impl Renderer {
 
     pub fn hud_size(&self) -> (u32, u32) {
         self.hud_size
+    }
+
+    /// Glyph metrics of the loaded font sheet, if one was found.
+    pub fn font(&self) -> Option<&crate::font::Font> {
+        self.font.as_ref()
+    }
+
+    /// Width of `text` in screen pixels at `scale`.
+    pub fn text_width(&self, text: &str, scale: f32) -> f32 {
+        match &self.font {
+            Some(font) => font.text_width(text, scale),
+            None => text.chars().count() as f32 * 8.0 * scale,
+        }
     }
 
     /// Uploads (or replaces) the geometry of one section.
@@ -659,13 +743,39 @@ impl Renderer {
 
     /// Clears the HUD batches; call before pushing quads.
     pub fn begin_hud(&mut self) {
-        self.hud_vertices.clear();
-        self.hud_indices.clear();
-        self.hud_block_vertices.clear();
-        self.hud_block_indices.clear();
+        for batch in &mut self.hud_batches {
+            batch.vertices.clear();
+            batch.indices.clear();
+        }
     }
 
-    /// Pushes a HUD quad that samples the block atlas (hotbar icons).
+    /// Pushes a quad into the batch for `texture`.
+    pub fn push_hud_quad_tex(
+        &mut self,
+        texture: HudTexture,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        uv: [f32; 4],
+        color: [u8; 4],
+    ) {
+        let batch = &mut self.hud_batches[texture as usize];
+        if (batch.vertices.len() / 4) >= MAX_HUD_QUADS {
+            return;
+        }
+        let base = batch.vertices.len() as u32;
+        let corners = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+        let uvs = [[uv[0], uv[1]], [uv[2], uv[1]], [uv[2], uv[3]], [uv[0], uv[3]]];
+        for i in 0..4 {
+            batch.vertices.push(HudVertex { pos: corners[i], uv: uvs[i], color });
+        }
+        batch
+            .indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
+    /// Pushes a quad that samples the block atlas (block item icons, GUI).
     pub fn push_hud_block_quad(
         &mut self,
         x: f32,
@@ -675,35 +785,38 @@ impl Renderer {
         uv: [f32; 4],
         color: [u8; 4],
     ) {
-        if (self.hud_block_vertices.len() / 4) >= MAX_HUD_QUADS {
-            return;
-        }
-        let base = self.hud_block_vertices.len() as u32;
-        let corners = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
-        let uvs = [[uv[0], uv[1]], [uv[2], uv[1]], [uv[2], uv[3]], [uv[0], uv[3]]];
-        for i in 0..4 {
-            self.hud_block_vertices.push(HudVertex { pos: corners[i], uv: uvs[i], color });
-        }
-        self.hud_block_indices
-            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        self.push_hud_quad_tex(HudTexture::Block, x, y, w, h, uv, color);
+    }
+
+    /// Pushes a quad that samples the container GUI sheet.
+    pub fn push_hud_gui_quad(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        uv: [f32; 4],
+        color: [u8; 4],
+    ) {
+        self.push_hud_quad_tex(HudTexture::Gui, x, y, w, h, uv, color);
+    }
+
+    /// Pushes a quad that samples the item sprite atlas.
+    pub fn push_hud_item_quad(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        uv: [f32; 4],
+        color: [u8; 4],
+    ) {
+        self.push_hud_quad_tex(HudTexture::Item, x, y, w, h, uv, color);
     }
 
     /// Pushes a textured quad in HUD pixel space (origin top-left).
     pub fn push_hud_quad(&mut self, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4], color: [u8; 4]) {
-        if (self.hud_vertices.len() / 4) >= MAX_HUD_QUADS {
-            return;
-        }
-        let base = self.hud_vertices.len() as u32;
-        let corners = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
-        let uvs = [[uv[0], uv[1]], [uv[2], uv[1]], [uv[2], uv[3]], [uv[0], uv[3]]];
-        for i in 0..4 {
-            self.hud_vertices.push(HudVertex {
-                pos: corners[i],
-                uv: uvs[i],
-                color,
-            });
-        }
-        self.hud_indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        self.push_hud_quad_tex(HudTexture::Font, x, y, w, h, uv, color);
     }
 
     /// Pushes a solid colour quad (used for panels and bars).
@@ -711,12 +824,34 @@ impl Renderer {
         self.push_hud_quad(x, y, w, h, [-1.0, -1.0, -1.0, -1.0], color);
     }
 
-    /// Draws one frame: world then HUD.
-    pub fn render(&mut self, camera: &Camera, sky_color: [f32; 3], sky_light: f32) {
+    /// Solid colour quad in a specific batch, for overlays that must sit under
+    /// (or over) a particular texture layer.
+    pub fn push_hud_rect_tex(
+        &mut self,
+        texture: HudTexture,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        color: [u8; 4],
+    ) {
+        self.push_hud_quad_tex(texture, x, y, w, h, [-1.0, -1.0, -1.0, -1.0], color);
+    }
+
+    /// Uploads everything this frame needs: the camera uniform and both HUD
+    /// vertex batches.
+    fn prepare_frame(&mut self, camera: &Camera, sky_color: [f32; 3], sky_light: f32) {
         let uniform = CameraUniform {
             view_proj: camera.view_projection().to_cols_array_2d(),
             camera_pos: [camera.pos[0] as f32, camera.pos[1] as f32, camera.pos[2] as f32, 1.0],
-            fog_color: [sky_color[0], sky_color[1], sky_color[2], 1.0],
+            // The target is sRGB, so the skylight tint has to be linear here
+            // for the presented colour to match the value the client chose.
+            fog_color: [
+                crate::srgb_to_linear(sky_color[0]),
+                crate::srgb_to_linear(sky_color[1]),
+                crate::srgb_to_linear(sky_color[2]),
+                1.0,
+            ],
             params: [
                 camera.fog_start as f32,
                 camera.fog_end as f32,
@@ -727,31 +862,19 @@ impl Renderer {
         };
         self.queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
 
-        if !self.hud_block_vertices.is_empty() {
-            self.queue.write_buffer(
-                &self.hud_block_vertex_buffer,
-                0,
-                bytemuck::cast_slice(&self.hud_block_vertices),
-            );
-            self.queue.write_buffer(
-                &self.hud_block_index_buffer,
-                0,
-                bytemuck::cast_slice(&self.hud_block_indices),
-            );
-        }
-        if !self.hud_vertices.is_empty() {
-            self.queue.write_buffer(
-                &self.hud_vertex_buffer,
-                0,
-                bytemuck::cast_slice(&self.hud_vertices),
-            );
-            self.queue.write_buffer(
-                &self.hud_index_buffer,
-                0,
-                bytemuck::cast_slice(&self.hud_indices),
-            );
+        for batch in &self.hud_batches {
+            if batch.indices.is_empty() {
+                continue;
+            }
+            self.queue.write_buffer(&batch.vertex_buffer, 0, bytemuck::cast_slice(&batch.vertices));
+            self.queue.write_buffer(&batch.index_buffer, 0, bytemuck::cast_slice(&batch.indices));
         }
 
+    }
+
+    /// Draws one frame: world then HUD.
+    pub fn render(&mut self, camera: &Camera, sky_color: [f32; 3], sky_light: f32) {
+        self.prepare_frame(camera, sky_color, sky_light);
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
@@ -769,19 +892,46 @@ impl Renderer {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        self.encode_world_and_hud(&mut encoder, &view, camera, sky_color);
 
+        self.queue.submit(Some(encoder.finish()));
+        // A `SurfaceTexture` that is dropped without `present` is *discarded*,
+        // so the window never showed anything and the swapchain ran dry.
+        drop(view);
+        self.queue.present(frame);
+
+        if self.first_frame {
+            self.first_frame = false;
+            log::info!(
+                "first frame presented: {}x{} {:?}, {} chunk sections uploaded",
+                self.config.width,
+                self.config.height,
+                self.config.format,
+                self.meshes.len()
+            );
+        }
+    }
+
+    /// Records the world pass and the HUD pass into `encoder`.
+    fn encode_world_and_hud(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        camera: &Camera,
+        sky_color: [f32; 3],
+    ) {
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("world"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: sky_color[0] as f64,
-                            g: sky_color[1] as f64,
-                            b: sky_color[2] as f64,
+                            r: crate::srgb_to_linear(sky_color[0]) as f64,
+                            g: crate::srgb_to_linear(sky_color[1]) as f64,
+                            b: crate::srgb_to_linear(sky_color[2]) as f64,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -841,7 +991,7 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("hud"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -862,36 +1012,121 @@ impl Renderer {
                 multiview_mask: None,
             });
 
-            if !self.hud_block_indices.is_empty() {
-                pass.set_pipeline(&self.hud_pipeline);
-                pass.set_bind_group(0, &self.chunk_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.hud_block_vertex_buffer.slice(..));
-                pass.set_index_buffer(self.hud_block_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..self.hud_block_indices.len() as u32, 0, 0..1);
-            }
-
-            if !self.hud_indices.is_empty() {
-                pass.set_pipeline(&self.hud_pipeline);
-                pass.set_bind_group(0, &self.hud_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.hud_vertex_buffer.slice(..));
-                pass.set_index_buffer(self.hud_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..self.hud_indices.len() as u32, 0, 0..1);
+            // GUI chrome, then icons, then text on top.
+            pass.set_pipeline(&self.hud_pipeline);
+            for layer in HUD_DRAW_ORDER {
+                let batch = &self.hud_batches[layer as usize];
+                if batch.indices.is_empty() {
+                    continue;
+                }
+                pass.set_bind_group(0, &self.hud_bind_groups[layer as usize], &[]);
+                pass.set_vertex_buffer(0, batch.vertex_buffer.slice(..));
+                pass.set_index_buffer(batch.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..batch.indices.len() as u32, 0, 0..1);
             }
         }
+    }
 
+    /// Renders one frame into an offscreen texture and writes it as a PNG.
+    ///
+    /// `--screenshot` uses this so a frame can be inspected without a display;
+    /// it also makes a visual regression visible in an automated run.
+    pub fn capture(
+        &mut self,
+        path: &std::path::Path,
+        camera: &Camera,
+        sky_color: [f32; 3],
+        sky_light: f32,
+    ) -> Result<(), String> {
+        let (width, height) = (self.config.width, self.config.height);
+        let format = self.config.format;
+        let target = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("capture"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        self.prepare_frame(camera, sky_color, sky_light);
+
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("capture"),
+        });
+        self.encode_world_and_hud(&mut encoder, &view, camera, sky_color);
+
+        // Readback rows must be aligned to 256 bytes.
+        let unpadded = width * 4;
+        let padded = unpadded.div_ceil(256) * 256;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("capture-readback"),
+            size: (padded * height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
         self.queue.submit(Some(encoder.finish()));
-        // The surface texture presents itself when dropped (wgpu 31).
 
-        if self.first_frame {
-            self.first_frame = false;
-            log::info!(
-                "first frame presented: {}x{} {:?}, {} chunk sections uploaded",
-                self.config.width,
-                self.config.height,
-                self.config.format,
-                self.meshes.len()
-            );
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| format!("gpu poll failed: {e:?}"))?;
+        let data = slice
+            .get_mapped_range()
+            .map_err(|e| format!("mapped range failed: {e:?}"))?
+            .to_vec();
+
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        let bgra = matches!(
+            format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        for y in 0..height as usize {
+            let src = &data[y * padded as usize..y * padded as usize + unpadded as usize];
+            let dst = &mut rgba[y * unpadded as usize..(y + 1) * unpadded as usize];
+            if bgra {
+                for x in 0..width as usize {
+                    dst[x * 4] = src[x * 4 + 2];
+                    dst[x * 4 + 1] = src[x * 4 + 1];
+                    dst[x * 4 + 2] = src[x * 4];
+                    dst[x * 4 + 3] = src[x * 4 + 3];
+                }
+            } else {
+                dst.copy_from_slice(src);
+            }
         }
+        readback.unmap();
+
+        let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        let writer = std::io::BufWriter::new(file);
+        let mut encoder = png::Encoder::new(writer, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+        writer.write_image_data(&rgba).map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     /// Number of draw calls issued last frame (mesh count after culling is

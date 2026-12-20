@@ -331,3 +331,359 @@ pub fn build_entity_atlas(assets: &Assets) -> EntityAtlas {
 
     EntityAtlas { width, height, pixels, rects }
 }
+
+// ---------------------------------------------------------------------------
+// GUI sheets (container backgrounds) and item sprites
+// ---------------------------------------------------------------------------
+
+/// Container background sheets, packed into one texture so the whole GUI can be
+/// drawn with a single bind group.
+pub struct GuiAtlas {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+    /// name -> pixel rectangle in the atlas.
+    pub rects: HashMap<&'static str, Rect>,
+}
+
+/// `(atlas name, resource path)` of the sheets the interface draws from.
+pub const GUI_SHEETS: &[(&str, &str)] = &[
+    ("inventory", "minecraft/textures/gui/container/inventory.png"),
+    ("generic_54", "minecraft/textures/gui/container/generic_54.png"),
+    ("crafting_table", "minecraft/textures/gui/container/crafting_table.png"),
+    ("furnace", "minecraft/textures/gui/container/furnace.png"),
+    ("hopper", "minecraft/textures/gui/container/hopper.png"),
+    ("dispenser", "minecraft/textures/gui/container/dispenser.png"),
+    ("brewing_stand", "minecraft/textures/gui/container/brewing_stand.png"),
+    ("enchanting_table", "minecraft/textures/gui/container/enchanting_table.png"),
+    ("anvil", "minecraft/textures/gui/container/anvil.png"),
+    ("beacon", "minecraft/textures/gui/container/beacon.png"),
+    ("villager", "minecraft/textures/gui/container/villager.png"),
+    ("widgets", "minecraft/textures/gui/widgets.png"),
+    ("icons", "minecraft/textures/gui/icons.png"),
+];
+
+pub fn build_gui_atlas(assets: &Assets) -> GuiAtlas {
+    let mut loaded: Vec<(&'static str, Image)> = Vec::new();
+    for (name, path) in GUI_SHEETS {
+        if let Some(image) = assets
+            .read(path)
+            .and_then(|bytes| crate::assets::decode_png_public(&bytes).ok())
+        {
+            loaded.push((name, image));
+        }
+    }
+
+    let width = loaded.iter().map(|(_, i)| i.width).max().unwrap_or(176).next_power_of_two().max(176);
+    let height: u32 = loaded.iter().map(|(_, i)| i.height + 2).sum::<u32>().next_power_of_two();
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    let mut rects = HashMap::new();
+    let mut y = 0u32;
+
+    for (name, image) in &loaded {
+        for dy in 0..image.height {
+            for dx in 0..image.width {
+                let si = ((dy * image.width + dx) * 4) as usize;
+                let di = (((y + dy) * width + dx) * 4) as usize;
+                if si + 3 < image.pixels.len() && di + 3 < pixels.len() {
+                    pixels[di..di + 4].copy_from_slice(&image.pixels[si..si + 4]);
+                }
+            }
+        }
+        let inset = 0.0;
+        rects.insert(
+            *name,
+            Rect {
+                u0: 0.0 + inset,
+                v0: y as f32 / height as f32 + inset,
+                u1: image.width as f32 / width as f32 - inset,
+                v1: (y + image.height) as f32 / height as f32 - inset,
+                x: 0,
+                y,
+                w: image.width,
+                h: image.height,
+            },
+        );
+        y += image.height + 2;
+    }
+
+    GuiAtlas { width, height, pixels, rects }
+}
+
+impl GuiAtlas {
+    /// UV rectangle of a sub-region of a sheet, in sheet pixel coordinates.
+    pub fn sub_rect(&self, name: &str, x: u32, y: u32, w: u32, h: u32) -> Option<[f32; 4]> {
+        let rect = self.rects.get(name)?;
+        let base_x = rect.x as f32;
+        let base_y = rect.y as f32;
+        Some([
+            (base_x + x as f32) / self.width as f32,
+            (base_y + y as f32) / self.height as f32,
+            (base_x + (x + w) as f32) / self.width as f32,
+            (base_y + (y + h) as f32) / self.height as f32,
+        ])
+    }
+}
+
+/// Item sprites for everything that is not a block.
+///
+/// The id -> texture table is the 1.8 registry; ids that are missing simply
+/// draw no icon, so a wrong entry can never break a window.
+pub struct ItemAtlas {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+    pub cell: u32,
+    pub rects: HashMap<&'static str, Rect>,
+}
+
+pub fn build_item_atlas(assets: &Assets) -> ItemAtlas {
+    let mut loaded: Vec<(&'static str, Image)> = Vec::new();
+    let mut seen: HashMap<&'static str, ()> = HashMap::new();
+    for (_, name) in ITEM_TEXTURES {
+        if seen.insert(name, ()).is_some() {
+            continue;
+        }
+        let path = format!("minecraft/textures/items/{name}.png");
+        let image = assets
+            .read(&path)
+            .and_then(|bytes| crate::assets::decode_png_public(&bytes).ok())
+            .unwrap_or_else(missing_texture);
+        loaded.push((name, image));
+    }
+
+    let cell = loaded.iter().map(|(_, i)| i.width.max(1)).max().unwrap_or(16).clamp(16, 64);
+    let columns = ((loaded.len() as f32).sqrt().ceil() as u32).max(1).next_power_of_two();
+    let rows = (loaded.len() as u32).div_ceil(columns).max(1);
+    let width = (columns * cell).next_power_of_two();
+    let height = (rows * cell).next_power_of_two();
+
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    let mut rects = HashMap::new();
+
+    for (index, (name, image)) in loaded.iter().enumerate() {
+        let x = (index as u32 % columns) * cell;
+        let y = (index as u32 / columns) * cell;
+        for dy in 0..cell {
+            let sy = dy * image.height / cell;
+            for dx in 0..cell {
+                let sx = dx * image.width / cell;
+                let si = ((sy * image.width + sx) * 4) as usize;
+                let di = (((y + dy) * width + x + dx) * 4) as usize;
+                if si + 3 < image.pixels.len() && di + 3 < pixels.len() {
+                    pixels[di..di + 4].copy_from_slice(&image.pixels[si..si + 4]);
+                }
+            }
+        }
+        let inset = 0.5 / width as f32;
+        rects.insert(
+            *name,
+            Rect {
+                u0: x as f32 / width as f32 + inset,
+                v0: y as f32 / height as f32 + inset,
+                u1: (x + cell) as f32 / width as f32 - inset,
+                v1: (y + cell) as f32 / height as f32 - inset,
+                x,
+                y,
+                w: cell,
+                h: cell,
+            },
+        );
+    }
+
+    ItemAtlas { width, height, pixels, cell, rects }
+}
+
+impl ItemAtlas {
+    pub fn uv(&self, name: &str) -> Option<[f32; 4]> {
+        self.rects.get(name).map(|r| [r.u0, r.v0, r.u1, r.v1])
+    }
+
+    /// Icon for an item stack, honouring the damage-value variants.
+    pub fn icon(&self, item_id: i16, damage: i16) -> Option<[f32; 4]> {
+        let name = item_texture(item_id, damage)?;
+        self.uv(name)
+    }
+}
+
+/// 1.8 item id -> sprite name (the registry order of `Items`).
+pub const ITEM_TEXTURES: &[(i16, &str)] = &[
+    (256, "iron_shovel"),
+    (257, "iron_pickaxe"),
+    (258, "iron_axe"),
+    (259, "flint_and_steel"),
+    (260, "apple"),
+    (261, "bow_standby"),
+    (262, "arrow"),
+    (263, "coal"),
+    (264, "diamond"),
+    (265, "iron_ingot"),
+    (266, "gold_ingot"),
+    (267, "iron_sword"),
+    (268, "wood_sword"),
+    (269, "wood_shovel"),
+    (270, "wood_pickaxe"),
+    (271, "wood_axe"),
+    (272, "stone_sword"),
+    (273, "stone_shovel"),
+    (274, "stone_pickaxe"),
+    (275, "stone_axe"),
+    (276, "diamond_sword"),
+    (277, "diamond_shovel"),
+    (278, "diamond_pickaxe"),
+    (279, "diamond_axe"),
+    (280, "stick"),
+    (281, "bowl"),
+    (282, "mushroom_stew"),
+    (283, "gold_sword"),
+    (284, "gold_shovel"),
+    (285, "gold_pickaxe"),
+    (286, "gold_axe"),
+    (287, "string"),
+    (288, "feather"),
+    (289, "gunpowder"),
+    (290, "wood_hoe"),
+    (291, "stone_hoe"),
+    (292, "iron_hoe"),
+    (293, "diamond_hoe"),
+    (294, "gold_hoe"),
+    (295, "seeds_wheat"),
+    (296, "wheat"),
+    (297, "bread"),
+    (298, "leather_helmet"),
+    (299, "leather_chestplate"),
+    (300, "leather_leggings"),
+    (301, "leather_boots"),
+    (302, "chainmail_helmet"),
+    (303, "chainmail_chestplate"),
+    (304, "chainmail_leggings"),
+    (305, "chainmail_boots"),
+    (306, "iron_helmet"),
+    (307, "iron_chestplate"),
+    (308, "iron_leggings"),
+    (309, "iron_boots"),
+    (310, "diamond_helmet"),
+    (311, "diamond_chestplate"),
+    (312, "diamond_leggings"),
+    (313, "diamond_boots"),
+    (314, "gold_helmet"),
+    (315, "gold_chestplate"),
+    (316, "gold_leggings"),
+    (317, "gold_boots"),
+    (318, "flint"),
+    (319, "porkchop_raw"),
+    (320, "porkchop_cooked"),
+    (321, "painting"),
+    (322, "apple_golden"),
+    (323, "sign"),
+    (324, "door_wood"),
+    (325, "bucket_empty"),
+    (326, "bucket_water"),
+    (327, "bucket_lava"),
+    (328, "minecart_normal"),
+    (329, "saddle"),
+    (330, "door_iron"),
+    (331, "redstone_dust"),
+    (332, "snowball"),
+    (333, "boat"),
+    (334, "leather"),
+    (335, "bucket_milk"),
+    (336, "brick"),
+    (337, "clay_ball"),
+    (338, "reeds"),
+    (339, "paper"),
+    (340, "book_normal"),
+    (341, "slimeball"),
+    (342, "minecart_chest"),
+    (343, "minecart_furnace"),
+    (344, "egg"),
+    (345, "compass"),
+    (346, "fishing_rod_uncast"),
+    (347, "clock"),
+    (348, "glowstone_dust"),
+    (349, "fish_cod_raw"),
+    (350, "fish_cod_cooked"),
+    (351, "dye_powder_red"),
+    (352, "bone"),
+    (353, "sugar"),
+    (354, "cake"),
+    (355, "bed"),
+    (356, "repeater"),
+    (357, "cookie"),
+    (358, "map_filled"),
+    (359, "shears"),
+    (360, "melon"),
+    (361, "seeds_pumpkin"),
+    (362, "seeds_melon"),
+    (363, "beef_raw"),
+    (364, "beef_cooked"),
+    (365, "chicken_raw"),
+    (366, "chicken_cooked"),
+    (367, "rotten_flesh"),
+    (368, "ender_pearl"),
+    (369, "blaze_rod"),
+    (370, "ghast_tear"),
+    (371, "gold_nugget"),
+    (372, "nether_wart"),
+    (373, "potion_bottle_drinkable"),
+    (374, "potion_bottle_empty"),
+    (375, "spider_eye"),
+    (376, "spider_eye_fermented"),
+    (377, "blaze_powder"),
+    (378, "magma_cream"),
+    (379, "brewing_stand"),
+    (380, "cauldron"),
+    (381, "ender_eye"),
+    (382, "melon_speckled"),
+    (383, "spawn_egg"),
+    (384, "experience_bottle"),
+    (385, "fireworks"),
+    (386, "fireworks_charge"),
+    (387, "comparator"),
+    (388, "netherbrick"),
+    (389, "quartz"),
+    (390, "minecart_tnt"),
+    (391, "minecart_hopper"),
+];
+
+/// Sprite for a stack, resolving the damage-value variants 1.8 uses for dyes,
+/// fish, coal and potions.
+pub fn item_texture(item_id: i16, damage: i16) -> Option<&'static str> {
+    match item_id {
+        263 if damage == 1 => Some("charcoal"),
+        322 if damage == 1 => Some("apple_golden"),
+        349 => Some(match damage {
+            1 => "fish_salmon_raw",
+            2 => "fish_clownfish_raw",
+            3 => "fish_pufferfish_raw",
+            _ => "fish_cod_raw",
+        }),
+        350 => Some(match damage {
+            1 => "fish_salmon_cooked",
+            _ => "fish_cod_cooked",
+        }),
+        351 => Some(match damage {
+            0 => "dye_powder_black",
+            1 => "dye_powder_red",
+            2 => "dye_powder_green",
+            3 => "dye_powder_brown",
+            4 => "dye_powder_blue",
+            5 => "dye_powder_purple",
+            6 => "dye_powder_cyan",
+            7 => "dye_powder_silver",
+            8 => "dye_powder_gray",
+            9 => "dye_powder_pink",
+            10 => "dye_powder_lime",
+            11 => "dye_powder_yellow",
+            12 => "dye_powder_light_blue",
+            13 => "dye_powder_magenta",
+            14 => "dye_powder_orange",
+            _ => "dye_powder_white",
+        }),
+        373 if damage >= 16384 => Some("potion_bottle_splash"),
+        _ => ITEM_TEXTURES
+            .iter()
+            .find(|(id, _)| *id == item_id)
+            .map(|(_, name)| *name),
+    }
+}

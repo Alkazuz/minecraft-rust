@@ -72,15 +72,36 @@ const FACE_TANGENTS: [[[i32; 3]; 2]; 6] = [
 /// Ambient occlusion curve indexed by the number of occluding side cells.
 const AO_BRIGHTNESS: [f32; 4] = [1.0, 0.8, 0.6, 0.45];
 
+/// How much light each face direction receives, straight from vanilla's
+/// `BlockModelRenderer` (`faceBrightness`): top, bottom, north/south, east/west.
+const FACE_BRIGHTNESS: [f32; 6] = [
+    0.5, // -Y
+    1.0, // +Y
+    0.8, // -Z
+    0.8, // +Z
+    0.6, // -X
+    0.6, // +X
+];
+
+/// Vanilla's light brightness table: `1/(4-3v)` maps a 0..1 light level to the
+/// lightmap value the fixed pipeline would sample.
+#[inline]
+fn brightness_table(level: f32) -> f32 {
+    let level = level.clamp(0.0, 1.0);
+    level / (4.0 - 3.0 * level)
+}
+
+/// Combines sky and block light the way the vanilla lightmap does.
+///
+/// The sun brightness never drops below 0.5 (vanilla's `getSunBrightness`
+/// returns `f1 * 0.5 + 0.5`), and it only scales the sky part of the light:
+/// evening terrain stays readable instead of turning black.
 #[inline]
 fn smooth_light(block_light: u8, sky_light: u8, sky_factor: f32) -> f32 {
-    // Vanilla brightness curve, then blend sky and block light the same way
-    // the light texture does.
-    let bl = block_light as f32 / 15.0;
-    let sl = sky_light as f32 / 15.0 * sky_factor;
-    let level = bl.max(sl);
-    let curved = level / (4.0 - 3.0 * level).max(0.0001);
-    (curved * 0.92 + 0.08).clamp(0.08, 1.0)
+    let sun = 0.5 + 0.5 * sky_factor.clamp(0.0, 1.0);
+    let sky = brightness_table(sky_light as f32 / 15.0) * (sun * 0.65 + 0.35);
+    let block = brightness_table(block_light as f32 / 15.0);
+    sky.max(block).clamp(0.0, 1.0)
 }
 
 struct MeshContext<'a> {
@@ -252,11 +273,15 @@ fn emit_boxes(
 
                 // Smooth lighting samples on the outside of the face.
                 let (light, ao) = corner_light(padded, x, y, z, normal, tangents, corner, ctx.sky_factor);
-                let brightness = light * ao;
+                // Vanilla multiplies the texture by light and biome tint in
+                // gamma space; our texture sampling is linear, so the product
+                // is converted to linear here and comes back out correctly
+                // encoded by the sRGB target.
+                let brightness = light * ao * FACE_BRIGHTNESS[face];
                 let color = [
-                    (tint[0] * brightness * 255.0).clamp(0.0, 255.0) as u8,
-                    (tint[1] * brightness * 255.0).clamp(0.0, 255.0) as u8,
-                    (tint[2] * brightness * 255.0).clamp(0.0, 255.0) as u8,
+                    (crate::srgb_to_linear(tint[0] * brightness) * 255.0).clamp(0.0, 255.0) as u8,
+                    (crate::srgb_to_linear(tint[1] * brightness) * 255.0).clamp(0.0, 255.0) as u8,
+                    (crate::srgb_to_linear(tint[2] * brightness) * 255.0).clamp(0.0, 255.0) as u8,
                     255,
                 ];
 
@@ -294,10 +319,12 @@ fn emit_cross(
         padded.sky_light(x, y, z),
         ctx.sky_factor,
     );
+    // Cross-shaped plants are lit like an upward face in vanilla.
+    let light = light * FACE_BRIGHTNESS[1];
     let color = [
-        (tint[0] * light * 255.0).clamp(0.0, 255.0) as u8,
-        (tint[1] * light * 255.0).clamp(0.0, 255.0) as u8,
-        (tint[2] * light * 255.0).clamp(0.0, 255.0) as u8,
+        (crate::srgb_to_linear(tint[0] * light) * 255.0).clamp(0.0, 255.0) as u8,
+        (crate::srgb_to_linear(tint[1] * light) * 255.0).clamp(0.0, 255.0) as u8,
+        (crate::srgb_to_linear(tint[2] * light) * 255.0).clamp(0.0, 255.0) as u8,
         255,
     ];
 

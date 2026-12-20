@@ -7,12 +7,13 @@ use std::sync::Arc;
 use mc_proto::net::{NetEvent, NetworkHandle};
 use mc_proto::packet::{BulkChunk, Clientbound, Serverbound, Slot};
 use mc_proto::PROTOCOL_VERSION;
-use mc_render::atlas::Rect;
+use mc_render::atlas::{GuiAtlas, ItemAtlas, Rect};
 use mc_render::{Atlas, Vertex};
 use mc_world::chunk::ChunkColumn;
 use mc_world::math::Aabb;
 use mc_world::world::{RayHit, World};
 
+use crate::container::{ClickRequest, Container, ContainerKind, Snapshot};
 use crate::entities::{self, EntityKind, EntityStore, RemoteEntity, Skin};
 use crate::interaction::{Interaction, TickInput, REACH};
 use crate::mesh_sched::MeshScheduler;
@@ -42,6 +43,9 @@ pub struct Game {
     pub disconnect_reason: Option<String>,
     pub meshes: MeshScheduler,
     atlas: Arc<Atlas>,
+    /// Container backgrounds and item sprites for the GUI.
+    pub gui_atlas: Arc<GuiAtlas>,
+    pub item_atlas: Arc<ItemAtlas>,
 
     /// Other players and mobs.
     pub entities: EntityStore,
@@ -54,6 +58,11 @@ pub struct Game {
     /// Player inventory slots as the server reports them (window 0, 45 slots).
     pub inventory: Vec<Slot>,
     pub held_slot: i8,
+
+    /// The window the player is looking at: their own inventory, a chest, ...
+    pub window: Option<Container>,
+    /// Clicks sent but not yet confirmed, keyed by transaction id.
+    pending_clicks: HashMap<i16, Snapshot>,
 
     /// Sound events produced this tick, drained by the audio engine.
     pub sounds: Vec<(String, f32)>,
@@ -72,6 +81,8 @@ impl Game {
     pub fn new(
         atlas: Arc<Atlas>,
         entity_rects: &HashMap<&'static str, (Rect, u32, u32)>,
+        gui_atlas: Arc<GuiAtlas>,
+        item_atlas: Arc<ItemAtlas>,
         view_distance: i32,
         mesh_threads: usize,
     ) -> Self {
@@ -91,12 +102,16 @@ impl Game {
             disconnect_reason: None,
             meshes: MeshScheduler::new(mesh_threads),
             atlas,
+            gui_atlas,
+            item_atlas,
             entities: EntityStore::default(),
             skins: entities::skins_from_atlas(entity_rects),
             target: None,
             interaction: Interaction::default(),
             inventory: vec![Slot::default(); 45],
             held_slot: 0,
+            window: None,
+            pending_clicks: HashMap::new(),
             sounds: Vec::new(),
             step_distance: 0.0,
             attack: false,
@@ -134,6 +149,11 @@ impl Game {
         self.inventory.get(index).cloned().unwrap_or_default()
     }
 
+    /// UV rectangle of an item sprite (non-block items), if the atlas has it.
+    pub fn item_icon_uv(&self, item_id: i16, damage: i16) -> Option<[f32; 4]> {
+        self.item_atlas.icon(item_id, damage)
+    }
+
     /// UV rectangle of a block item icon, for the hotbar.
     pub fn block_icon_uv(&self, item_id: i16) -> Option<[f32; 4]> {
         if !(1..=197).contains(&item_id) {
@@ -151,6 +171,76 @@ impl Game {
                 net.send(Serverbound::HeldItemChange(slot as i16));
             }
         }
+    }
+
+    /// True while a container GUI is on screen (the hotbar is hidden then).
+    pub fn window_open(&self) -> bool {
+        self.window.is_some()
+    }
+
+    /// Opens the player's own inventory (window 0) without asking the server,
+    /// exactly like pressing E in vanilla.
+    pub fn open_player_inventory(&mut self) {
+        if self.window.is_some() {
+            return;
+        }
+        let mut window = Container::player();
+        window.slots.clone_from(&self.inventory);
+        self.window = Some(window);
+    }
+
+    /// Closes the open window, telling the server when it was its own.
+    pub fn close_window(&mut self) {
+        if let Some(window) = self.window.take() {
+            if window.id != 0 {
+                if let Some(net) = &self.net {
+                    net.send(Serverbound::CloseWindow(window.id));
+                }
+            }
+        }
+        self.pending_clicks.clear();
+    }
+
+    /// Handles one mouse click inside the open window.
+    ///
+    /// `mode` follows vanilla (0 normal, 1 quick move, 2 swap, 4 drop,
+    /// 6 gather); `slot` is `-999` for a click outside the slot grid.
+    pub fn click_slot(&mut self, slot: i16, button: i8, mode: i8) {
+        let Some(window) = self.window.as_mut() else { return };
+        let Some(request) = window.click(slot, button, mode) else { return };
+        let window_id = window.id;
+        let ClickRequest { slot, button, mode, action_number, clicked_item, snapshot } = request;
+        self.pending_clicks.insert(action_number, snapshot);
+        // Keep the hotbar and the held item in step with the prediction.
+        if window_id == 0 {
+            self.inventory.clone_from(&self.window.as_ref().unwrap().slots);
+        }
+        if let Some(net) = &self.net {
+            net.send(Serverbound::ClickWindow {
+                window_id,
+                slot,
+                button,
+                action_number,
+                mode,
+                clicked_item,
+            });
+            // Vanilla always confirms the transaction back to the server.
+            net.send(Serverbound::ConfirmTransaction {
+                window_id,
+                action_number,
+                accepted: true,
+            });
+        }
+    }
+
+    /// Drops the held stack or a single item from the cursor (Q in a GUI).
+    pub fn drop_from_window(&mut self, all: bool) {
+        self.click_slot(-999, if all { 1 } else { 0 }, 0);
+    }
+
+    /// Swaps the hovered slot with a hotbar slot (number keys in a GUI).
+    pub fn swap_with_hotbar(&mut self, slot: i16, hotbar: i8) {
+        self.click_slot(slot, hotbar, 2);
     }
 
     pub fn send_chat(&mut self, message: &str) {
@@ -375,17 +465,69 @@ impl Game {
             }
             Clientbound::WindowItems { window_id, items } => {
                 if window_id == 0 {
-                    for (index, item) in items.into_iter().enumerate() {
+                    for (index, item) in items.iter().enumerate() {
                         if let Some(slot) = self.inventory.get_mut(index) {
-                            *slot = item;
+                            *slot = item.clone();
                         }
+                    }
+                }
+                if let Some(window) = self.window.as_mut() {
+                    if window.id == window_id {
+                        window.set_items(items);
                     }
                 }
             }
             Clientbound::SetSlot { window_id, slot, item } => {
                 if window_id == 0 {
                     if let Some(entry) = self.inventory.get_mut(slot.max(0) as usize) {
-                        *entry = item;
+                        *entry = item.clone();
+                    }
+                }
+                if let Some(window) = self.window.as_mut() {
+                    if window.id == window_id {
+                        window.set_slot(slot.max(0) as usize, item);
+                    }
+                }
+            }
+            Clientbound::OpenWindow { window_id, inventory_type, title, slot_count, entity_id } => {
+                let _ = entity_id;
+                let kind = ContainerKind::from_open(inventory_type, slot_count);
+                let name = if title.trim().is_empty() {
+                    kind.fallback_title().to_string()
+                } else {
+                    strip_chat_formatting(&title)
+                };
+                self.window = Some(Container::new(window_id as i8, kind, name, slot_count as usize));
+                self.pending_clicks.clear();
+            }
+            Clientbound::CloseWindow { window_id } => {
+                if self.window.as_ref().map(|w| w.id) == Some(window_id) {
+                    self.window = None;
+                }
+            }
+            Clientbound::WindowProperty { window_id, property, value } => {
+                if let Some(window) = self.window.as_mut() {
+                    if window.id == window_id && property >= 0 {
+                        let index = property as usize;
+                        if window.properties.len() <= index {
+                            window.properties.resize(index + 1, 0);
+                        }
+                        window.properties[index] = value;
+                    }
+                }
+            }
+            Clientbound::ConfirmTransaction { window_id, action_id, accepted } => {
+                let snapshot = self.pending_clicks.remove(&action_id);
+                if !accepted {
+                    // The server rejected the prediction: put the window back
+                    // the way it was and let its own SetSlot packets resync.
+                    if let (Some(window), Some(snapshot)) = (self.window.as_mut(), snapshot) {
+                        if window.id == window_id {
+                            window.restore(&snapshot);
+                            if window.id == 0 {
+                                self.inventory.clone_from(&window.slots);
+                            }
+                        }
                     }
                 }
             }
@@ -444,6 +586,12 @@ impl Game {
         self.target = self.world.raycast(eye, look, REACH);
 
         self.player.tick(&self.world, &mut packets);
+
+        // A container GUI swallows clicks, so the crosshair never swings.
+        if self.window.is_some() {
+            self.attack = false;
+            self.use_item = false;
+        }
 
         let held = self.held_item();
         let input = TickInput {
