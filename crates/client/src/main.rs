@@ -72,6 +72,7 @@ struct State {
     fps_counter: perf::FpsCounter,
     frame_started: Instant,
     packet_estimate: u64,
+    reported_meshes: bool,
 }
 
 impl ApplicationHandler for App {
@@ -145,6 +146,7 @@ impl ApplicationHandler for App {
             fps_counter: perf::FpsCounter::default(),
             frame_started: Instant::now(),
             packet_estimate: 0,
+            reported_meshes: false,
         };
         state.grab_mouse(true);
         self.state = Some(state);
@@ -271,6 +273,15 @@ impl State {
 
         self.game.poll_network();
         self.game.update_meshes(&mut self.renderer);
+
+        if !self.reported_meshes && self.renderer.mesh_count() > 0 {
+            self.reported_meshes = true;
+            log::info!(
+                "world online: {} sections on the GPU, {} chunks loaded",
+                self.renderer.mesh_count(),
+                self.game.world.chunk_count()
+            );
+        }
         self.renderer.update_animations(self.fps_counter.elapsed_ms());
 
         // Camera follows the player's eye.

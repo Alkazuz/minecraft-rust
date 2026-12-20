@@ -58,6 +58,7 @@ pub struct Renderer {
     camera_bind_group: wgpu::BindGroup,
     chunk_bind_group: wgpu::BindGroup,
     hud_bind_group: wgpu::BindGroup,
+    first_frame: bool,
     /// Kept alive for the lifetime of `hud_bind_group`.
     #[allow(dead_code)]
     hud_texture: wgpu::Texture,
@@ -451,6 +452,7 @@ impl Renderer {
             hud_vertex_buffer,
             hud_index_buffer,
             hud_capacity,
+            first_frame: true,
             animated: atlas.animated.clone(),
             atlas_cell: atlas.cell,
             gpu_bytes: 0,
@@ -718,6 +720,17 @@ impl Renderer {
 
         self.queue.submit(Some(encoder.finish()));
         // The surface texture presents itself when dropped (wgpu 31).
+
+        if self.first_frame {
+            self.first_frame = false;
+            log::info!(
+                "first frame presented: {}x{} {:?}, {} chunk sections uploaded",
+                self.config.width,
+                self.config.height,
+                self.config.format,
+                self.meshes.len()
+            );
+        }
     }
 
     /// Number of draw calls issued last frame (mesh count after culling is
