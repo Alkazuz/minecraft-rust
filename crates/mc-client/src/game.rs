@@ -719,11 +719,12 @@ impl Game {
         }
     }
 
-    /// Vanilla `World.getSunBrightness(1.0)`: 1.0 at noon, 0.2 at midnight.
-    pub fn sun_brightness(&self) -> f32 {
-        // `WorldProvider.calculateCelestialAngle(worldTime, 1.0F)`. Java's `%`
-        // truncates towards zero, so a negative time would stay negative — but
-        // `set_world_time` already folded the sign into the cycle flag.
+    /// Vanilla `WorldProvider.calculateCelestialAngle(worldTime, 1.0F)`:
+    /// 0.0 at noon, 0.5 at midnight.
+    pub fn celestial_angle(&self) -> f32 {
+        // Java's `%` truncates towards zero, so a negative time would stay
+        // negative — but the time update already folded the sign into the
+        // daylight-cycle flag.
         let i = self.world_time % 24000;
         let mut angle = (i as f32 + 1.0) / 24000.0 - 0.25;
         if angle < 0.0 {
@@ -733,12 +734,141 @@ impl Game {
             angle -= 1.0;
         }
         let blended = 1.0 - ((angle * std::f32::consts::PI).cos() + 1.0) * 0.5;
-        angle += (blended - angle) / 3.0;
+        angle + (blended - angle) / 3.0
+    }
 
+    /// Vanilla `World.getSunBrightness(1.0)`: 1.0 at noon, 0.2 at midnight.
+    pub fn sun_brightness(&self) -> f32 {
+        let angle = self.celestial_angle();
         let mut brightness = 1.0 - ((angle * std::f32::consts::TAU).cos() * 2.0 + 0.2);
         brightness = brightness.clamp(0.0, 1.0);
         brightness = 1.0 - brightness;
         (brightness * 0.8 + 0.2) * (1.0 - self.world.ambient_darkness)
+    }
+
+    /// Daylight factor shared by the sky and cloud colours:
+    /// `cos(angle * 2pi) * 2 + 0.5`, clamped.
+    fn daylight(&self) -> f32 {
+        ((self.celestial_angle() * std::f32::consts::TAU).cos() * 2.0 + 0.5).clamp(0.0, 1.0)
+    }
+
+    /// Vanilla `World.getSkyColor`: the biome sky colour scaled by daylight.
+    pub fn sky_color(&self) -> [f32; 3] {
+        let base = biome_sky_color(self.biome_temperature());
+        let f = self.daylight();
+        [base[0] * f, base[1] * f, base[2] * f]
+    }
+
+    /// Vanilla `EntityRenderer.updateFogColor` without rain or underwater fog.
+    pub fn fog_color(&self) -> [f32; 3] {
+        // `f = 0.25 + 0.75 * renderDistance / 32`, then `1 - f^0.25`.
+        let f = 0.25 + 0.75 * self.view_distance as f32 / 32.0;
+        let blend = 1.0 - f.powf(0.25);
+        let angle = self.celestial_angle();
+        let day = self.daylight();
+        // `WorldProvider.getFogColor`.
+        let mut fog = [0.752_941_2, 0.847_058_8, 1.0];
+        fog[0] *= day * 0.94 + 0.06;
+        fog[1] *= day * 0.94 + 0.06;
+        fog[2] *= day * 0.91 + 0.09;
+        let _ = angle;
+        let sky = self.sky_color();
+        [
+            fog[0] + (sky[0] - fog[0]) * blend,
+            fog[1] + (sky[1] - fog[1]) * blend,
+            fog[2] + (sky[2] - fog[2]) * blend,
+        ]
+    }
+
+    /// Vanilla `World.getCloudColour`, gamma space.
+    pub fn cloud_color(&self) -> [f32; 3] {
+        let f = self.daylight();
+        [f * 0.9 + 0.1, f * 0.9 + 0.1, f * 0.85 + 0.15]
+    }
+
+    fn biome_temperature(&self) -> f32 {
+        let p = &self.player.motion.pos;
+        biome_temperature(self.world.biome(p[0].floor() as i32, p[2].floor() as i32))
+    }
+
+    pub fn player_biome(&self) -> u8 {
+        let p = &self.player.motion.pos;
+        self.world.biome(p[0].floor() as i32, p[2].floor() as i32)
+    }
+
+    /// The colours the sky pass draws with this frame.
+    pub fn sky(&self) -> mc_render::Sky {
+        mc_render::Sky {
+            color: self.sky_color(),
+            fog: self.fog_color(),
+            light: self.sky_light,
+        }
+    }
+
+    /// Builds vanilla's flat cloud layer (`RenderGlobal.renderClouds`).
+    ///
+    /// The layer covers a 512×512 block square around the camera and samples a
+    /// 2048 block period of `clouds.png`, which is why the texture needs a
+    /// repeating sampler.
+    pub fn build_clouds(&self) -> Vec<mc_render::Vertex> {
+        use mc_render::Vertex;
+        let mut out = Vec::new();
+        // `shouldRenderClouds` and `isSurfaceWorld`.
+        if !self.world.is_surface() {
+            return out;
+        }
+
+        let eye = self.eye_and_look().0;
+        let ticks = self.tick_count as f64;
+        let height = 128.0f32 + 0.33;
+        // Vanilla scrolls the layer east and wraps it every 2048 blocks.
+        let scroll_x = (eye[0] + ticks * 0.03) / 2048.0;
+        let scroll_z = eye[2] / 2048.0;
+        let u0 = (scroll_x - scroll_x.floor()) as f32;
+        let v0 = (scroll_z - scroll_z.floor()) as f32;
+
+        let c = self.cloud_color();
+        let color = [
+            (mc_render::srgb_to_linear(c[0]) * 255.0).round().clamp(0.0, 255.0) as u8,
+            (mc_render::srgb_to_linear(c[1]) * 255.0).round().clamp(0.0, 255.0) as u8,
+            (mc_render::srgb_to_linear(c[2]) * 255.0).round().clamp(0.0, 255.0) as u8,
+            204, // vanilla's 0.8 alpha
+        ];
+        // Each quad covers 32 blocks; 512 blocks of texture period.
+        let step = 32.0f32;
+        let scale = 1.0 / 2048.0;
+        let mut quad = |x: f32, z: f32| {
+            let u = u0 + x * scale;
+            let v = v0 + z * scale;
+            let du = step * scale;
+            let (x0, x1) = (eye[0] as f32 + x, eye[0] as f32 + x + step);
+            let (z0, z1) = (eye[2] as f32 + z, eye[2] as f32 + z + step);
+            let corners = [
+                ([x0, height, z1], [u, v + du]),
+                ([x1, height, z1], [u + du, v + du]),
+                ([x1, height, z0], [u + du, v]),
+                ([x0, height, z0], [u, v]),
+            ];
+            // Vanilla disables culling for the cloud layer, so emit both
+            // windings and let it be visible from below.
+            for order in [[0, 1, 2, 0, 2, 3], [0, 2, 1, 0, 3, 2]] {
+                for i in order {
+                    let (pos, uv) = corners[i];
+                    out.push(Vertex { pos, uv, color });
+                }
+            }
+        };
+
+        let mut x = -256.0;
+        while x < 256.0 {
+            let mut z = -256.0;
+            while z < 256.0 {
+                quad(x, z);
+                z += step;
+            }
+            x += step;
+        }
+        out
     }
 
     fn update_sky(&mut self) {
@@ -861,17 +991,6 @@ impl Game {
                 self.push_step_sound(id);
             }
         }
-    }
-
-    pub fn sky_color(&self) -> [f32; 3] {
-        let light = self.sky_light;
-        let base = [0.47, 0.65, 1.0];
-        let night = [0.02, 0.02, 0.05];
-        [
-            night[0] + (base[0] - night[0]) * light,
-            night[1] + (base[1] - night[1]) * light,
-            night[2] + (base[2] - night[2]) * light,
-        ]
     }
 
     pub fn update_meshes(&mut self, renderer: &mut mc_render::Renderer) {
@@ -1039,6 +1158,45 @@ impl Game {
 
     pub fn protocol_version(&self) -> i32 {
         PROTOCOL_VERSION
+    }
+}
+
+/// Vanilla biome temperatures (the ones `getSkyColorByTemp` reads).
+fn biome_temperature(biome: u8) -> f32 {
+    match biome {
+        0 | 24 => 0.5,          // ocean, deep ocean
+        2..=4 | 132 | 30..=31 => 0.7, // desert, hills, taiga
+        5..=6 | 134 | 133 => 0.25, // taiga
+        8..=9 | 130 | 131 => 0.8,  // swamp
+        12 | 13 | 140 | 149 | 151 => 2.0, // ice plains, ice mountains
+        21..=23 | 150 | 152 => 1.2,       // jungle
+        27 | 28 | 29 | 157 => 0.7,        // birch/roofed forest
+        32..=39 | 160..=161 => 1.0,       // mesa, savanna
+        _ => 0.8,                         // plains and everything else
+    }
+}
+
+/// `BiomeGenBase.getSkyColorByTemp`: an HSV hue that shifts with the
+/// temperature, converted to RGB.
+fn biome_sky_color(temp: f32) -> [f32; 3] {
+    let t = (temp / 3.0).clamp(-1.0, 1.0);
+    hsv_to_rgb(0.622_222_24 - t * 0.05, 0.5 + t * 0.1, 1.0)
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
+    let h = (h.fract() + 1.0).fract() * 6.0;
+    let i = h.floor();
+    let f = h - i;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - s * f);
+    let t = v * (1.0 - s * (1.0 - f));
+    match i as i32 % 6 {
+        0 => [v, t, p],
+        1 => [q, v, p],
+        2 => [p, v, t],
+        3 => [p, q, v],
+        4 => [t, p, v],
+        _ => [v, p, q],
     }
 }
 

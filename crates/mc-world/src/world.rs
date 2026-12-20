@@ -170,6 +170,21 @@ impl World {
         self.chunk(x >> 4, z >> 4).is_some()
     }
 
+    /// Biome id at a block column, plains (1) before the column arrives.
+    #[inline]
+    pub fn biome(&self, x: i32, z: i32) -> u8 {
+        match self.chunk(x >> 4, z >> 4) {
+            Some(chunk) => chunk.read().biome[((z & 15) * 16 + (x & 15)) as usize],
+            None => 1,
+        }
+    }
+
+    /// True for the overworld, the only dimension with a sky.
+    #[inline]
+    pub fn is_surface(&self) -> bool {
+        self.dimension == 0
+    }
+
     #[inline]
     pub fn block_light(&self, x: i32, y: i32, z: i32) -> u8 {
         let (cx, cz) = (x >> 4, z >> 4);

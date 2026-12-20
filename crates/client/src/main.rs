@@ -140,6 +140,7 @@ impl ApplicationHandler for App {
             &self.args.resource_packs,
         )));
         let font = assets.font();
+        let clouds = assets.texture("environment/clouds");
         let renderer = Renderer::new(
             &instance,
             surface,
@@ -150,6 +151,7 @@ impl ApplicationHandler for App {
             &gui_atlas,
             &item_atlas,
             font,
+            clouds,
         );
 
         let mut game = Game::new(
@@ -627,12 +629,13 @@ impl State {
 
         let t_geom = Instant::now();
 
-        let sky = self.game.sky_color();
+        let sky = self.game.sky();
+        self.renderer.set_cloud_vertices(&self.game.build_clouds());
 
         if let Some(path) = self.screenshot.clone() {
             if !self.captured && self.fps_counter.elapsed_ms() >= self.screenshot_delay * 1000.0 {
                 self.captured = true;
-                match self.renderer.capture(&path, &self.camera, sky, self.game.sky_light) {
+                match self.renderer.capture(&path, &self.camera, sky) {
                     Ok(()) => log::info!(
                         "screenshot: {} ({} chunks, {} sections on the GPU, {} fps)",
                         path.display(),
@@ -646,7 +649,7 @@ impl State {
         }
 
         let t_hud = Instant::now();
-        self.renderer.render(&self.camera, sky, self.game.sky_light);
+        self.renderer.render(&self.camera, sky);
         let t_draw = Instant::now();
 
         if log::log_enabled!(log::Level::Debug) && (self.frame_count < 40 || self.frame_count % 30 == 0) {

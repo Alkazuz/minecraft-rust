@@ -3,6 +3,13 @@ struct Camera {
     camera_pos: vec4<f32>,
     fog_color: vec4<f32>,
     params: vec4<f32>,
+    screen: vec4<f32>,
+    sky_color: vec4<f32>,
+    fog_srgb: vec4<f32>,
+    forward: vec4<f32>,
+    right: vec4<f32>,
+    up: vec4<f32>,
+    proj: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;

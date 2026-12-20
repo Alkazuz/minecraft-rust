@@ -350,7 +350,12 @@ fn build() -> Box<[BlockDef; 256]> {
             ],
         ),
     );
-    set(18, glass("leaves", many!("leaves_oak", "leaves_spruce", "leaves_birch", "leaves_jungle")));
+    set(18, {
+        // Leaves are drawn with the foliage colormap on top of a grey texture.
+        let mut d = glass("leaves", many!("leaves_oak", "leaves_spruce", "leaves_birch", "leaves_jungle"));
+        d.tint = Tint::Foliage;
+        d
+    });
     set(19, b("sponge", Kind::Cube, true, true, one!("sponge")));
     set(20, glass("glass", one!("glass")));
     set(21, b("lapis_ore", Kind::Cube, true, true, one!("lapis_ore")));

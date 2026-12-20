@@ -25,6 +25,34 @@ struct CameraUniform {
     params: [f32; 4],
     /// (viewport width, viewport height, 0, 0) for the HUD pass.
     screen: [f32; 4],
+    /// Zenith colour, gamma space (vanilla `World.getSkyColor`).
+    sky_color: [f32; 4],
+    /// Horizon/fog colour, gamma space (vanilla `updateFogColor`).
+    fog_srgb: [f32; 4],
+    forward: [f32; 4],
+    right: [f32; 4],
+    up: [f32; 4],
+    /// (tan(fov/2), aspect, 0, 0) for the sky ray reconstruction.
+    proj: [f32; 4],
+}
+
+/// Colours that make up the sky: the zenith colour, the fog/horizon colour and
+/// the skylight factor the mesher baked into the terrain.
+#[derive(Debug, Clone, Copy)]
+pub struct Sky {
+    pub color: [f32; 3],
+    pub fog: [f32; 3],
+    pub light: f32,
+}
+
+impl Default for Sky {
+    fn default() -> Self {
+        Self {
+            color: [0.47, 0.65, 1.0],
+            fog: [0.70, 0.81, 1.0],
+            light: 1.0,
+        }
+    }
 }
 
 struct GpuMesh {
@@ -52,6 +80,8 @@ pub struct Renderer {
     pub config: wgpu::SurfaceConfiguration,
 
     chunk_pipeline: wgpu::RenderPipeline,
+    /// Full-screen gradient drawn behind the world.
+    sky_pipeline: wgpu::RenderPipeline,
     hud_pipeline: wgpu::RenderPipeline,
 
     camera_buffer: wgpu::Buffer,
@@ -67,11 +97,26 @@ pub struct Renderer {
     /// Vertex capacity of `entity_buffer`.
     #[allow(dead_code)]
     entity_capacity: u64,
+    /// One buffer per unindexed batch: `queue.write_buffer` calls are staged
+    /// before the command buffer runs, so sharing one buffer would make every
+    /// draw read the last upload.
+    outline_buffer: wgpu::Buffer,
+    held_block_buffer: wgpu::Buffer,
+    held_item_buffer: wgpu::Buffer,
+    cloud_buffer: wgpu::Buffer,
     /// Selection-outline geometry, drawn with the block atlas' white cell.
     outline_vertices: Vec<Vertex>,
     /// Held block geometry (block atlas) and held item sprite (item atlas).
     held_block_vertices: Vec<Vertex>,
     held_item_vertices: Vec<Vertex>,
+    /// Cloud layer: geometry rebuilt when the player moves, texture with a
+    /// repeating sampler so the layer can tile past its edges.
+    cloud_vertices: Vec<Vertex>,
+    cloud_bind_group: wgpu::BindGroup,
+    #[allow(dead_code)]
+    cloud_texture: wgpu::Texture,
+    /// Sky colours for the current frame.
+    sky: Sky,
     /// Bitmap font metrics, built from the player's own font sheet.
     font: Option<crate::font::Font>,
     /// One batch per HUD texture, drawn back to front.
@@ -102,6 +147,41 @@ pub struct Renderer {
 }
 
 const MAX_HUD_QUADS: usize = 4096;
+
+/// Builds the bind group shared by every pipeline: the camera uniform, one
+/// texture and a nearest sampler.
+fn make_bind_group_with(
+    device: &wgpu::Device,
+    camera_buffer: &wgpu::Buffer,
+    layout: &wgpu::BindGroupLayout,
+    tex: &wgpu::TextureView,
+    label: &str,
+    address: wgpu::AddressMode,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: camera_buffer.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(tex) },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&device.create_sampler(
+                    &wgpu::SamplerDescriptor {
+                        label: Some("nearest"),
+                        mag_filter: wgpu::FilterMode::Nearest,
+                        min_filter: wgpu::FilterMode::Nearest,
+                        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+                        address_mode_u: address,
+                        address_mode_v: address,
+                        address_mode_w: address,
+                        ..Default::default()
+                    },
+                )),
+            },
+        ],
+    })
+}
 
 /// Which texture a HUD quad samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +226,7 @@ impl Renderer {
         gui_atlas: &crate::atlas::GuiAtlas,
         item_atlas: &crate::atlas::ItemAtlas,
         hud_image: Option<crate::assets::Image>,
+        cloud_image: Option<crate::assets::Image>,
     ) -> Self {
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -267,6 +348,39 @@ impl Renderer {
         );
         let hud_view = hud_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
+        // --- cloud texture --------------------------------------------------
+        let (cloud_w, cloud_h, cloud_pixels) = match &cloud_image {
+            Some(img) => (img.width.max(1), img.height.max(1), img.pixels.clone()),
+            None => (1, 1, vec![255, 255, 255, 255]),
+        };
+        let cloud_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("clouds"),
+            size: wgpu::Extent3d { width: cloud_w, height: cloud_h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &cloud_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &cloud_pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(cloud_w * 4),
+                rows_per_image: Some(cloud_h),
+            },
+            wgpu::Extent3d { width: cloud_w, height: cloud_h, depth_or_array_layers: 1 },
+        );
+        let cloud_view = cloud_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
         // --- entity texture -------------------------------------------------
         let entity_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("entity-atlas"),
@@ -379,38 +493,18 @@ impl Renderer {
         });
 
         let make_bind_group = |tex: &wgpu::TextureView, label: &str| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: camera_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(tex),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&device.create_sampler(
-                            &wgpu::SamplerDescriptor {
-                                label: Some("nearest"),
-                                mag_filter: wgpu::FilterMode::Nearest,
-                                min_filter: wgpu::FilterMode::Nearest,
-                                mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-                                address_mode_u: wgpu::AddressMode::ClampToEdge,
-                                address_mode_v: wgpu::AddressMode::ClampToEdge,
-                                address_mode_w: wgpu::AddressMode::ClampToEdge,
-                                ..Default::default()
-                            },
-                        )),
-                    },
-                ],
-            })
+            make_bind_group_with(&device, &camera_buffer, &bind_group_layout, tex, label, wgpu::AddressMode::ClampToEdge)
         };
 
         let chunk_bind_group = make_bind_group(&atlas_view, "chunk-bg");
+        let cloud_bind_group = make_bind_group_with(
+            &device,
+            &camera_buffer,
+            &bind_group_layout,
+            &cloud_view,
+            "cloud-bg",
+            wgpu::AddressMode::Repeat,
+        );
         let hud_bind_group = make_bind_group(&hud_view, "hud-bg");
         let entity_bind_group = make_bind_group(&entity_view, "entity-bg");
         let gui_view = gui_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -440,6 +534,10 @@ impl Renderer {
         let hud_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("hud"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/hud.wgsl").into()),
+        });
+        let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sky"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/sky.wgsl").into()),
         });
 
         let depth_format = wgpu::TextureFormat::Depth32Float;
@@ -496,6 +594,45 @@ impl Renderer {
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // The sky is one oversized triangle drawn before the world; it needs no
+        // vertex buffer and ignores depth.
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sky-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &sky_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &sky_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -567,6 +704,18 @@ impl Renderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let small_vertex_buffer = |label: &str, vertices: u64| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: vertices * std::mem::size_of::<Vertex>() as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let outline_buffer = small_vertex_buffer("outline-vertices", 4096);
+        let held_block_buffer = small_vertex_buffer("held-block-vertices", 4096);
+        let held_item_buffer = small_vertex_buffer("held-item-vertices", 4096);
+        let cloud_buffer = small_vertex_buffer("cloud-vertices", 16384);
 
         // Every batch gets room for MAX_HUD_QUADS quads: four vertices and
         // six indices each.
@@ -593,6 +742,7 @@ impl Renderer {
             surface,
             config,
             chunk_pipeline,
+            sky_pipeline,
             hud_pipeline,
             camera_buffer,
             camera_bind_group: chunk_bind_group.clone(),
@@ -614,9 +764,17 @@ impl Renderer {
             entity_vertices: Vec::new(),
             entity_buffer,
             entity_capacity: 65536,
+            outline_buffer,
+            held_block_buffer,
+            held_item_buffer,
+            cloud_buffer,
             outline_vertices: Vec::new(),
             held_block_vertices: Vec::new(),
             held_item_vertices: Vec::new(),
+            cloud_vertices: Vec::new(),
+            cloud_bind_group,
+            cloud_texture,
+            sky: Sky::default(),
             animated: atlas.animated.clone(),
             atlas_cell: atlas.cell,
             gpu_bytes: 0,
@@ -882,26 +1040,57 @@ impl Renderer {
 
     /// Uploads everything this frame needs: the camera uniform and both HUD
     /// vertex batches.
-    fn prepare_frame(&mut self, camera: &Camera, sky_color: [f32; 3], sky_light: f32) {
+    fn prepare_frame(&mut self, camera: &Camera, sky: Sky) {
+        let forward = camera.forward();
+        // Same basis `Mat4::view` builds: right = forward x up, up = right x
+        // forward.
+        let right = {
+            let v = [
+                forward[1] * 0.0 - forward[2] * 1.0,
+                forward[2] * 0.0 - forward[0] * 0.0,
+                forward[0] * 1.0 - forward[1] * 0.0,
+            ];
+            let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
+            [v[0] / len, v[1] / len, v[2] / len]
+        };
+        let up = [
+            right[1] * forward[2] - right[2] * forward[1],
+            right[2] * forward[0] - right[0] * forward[2],
+            right[0] * forward[1] - right[1] * forward[0],
+        ];
         let uniform = CameraUniform {
             view_proj: camera.view_projection().to_cols_array_2d(),
             camera_pos: [camera.pos[0] as f32, camera.pos[1] as f32, camera.pos[2] as f32, 1.0],
             // The target is sRGB, so the skylight tint has to be linear here
             // for the presented colour to match the value the client chose.
             fog_color: [
-                crate::srgb_to_linear(sky_color[0]),
-                crate::srgb_to_linear(sky_color[1]),
-                crate::srgb_to_linear(sky_color[2]),
+                crate::srgb_to_linear(sky.fog[0]),
+                crate::srgb_to_linear(sky.fog[1]),
+                crate::srgb_to_linear(sky.fog[2]),
                 1.0,
             ],
             params: [
                 camera.fog_start as f32,
                 camera.fog_end as f32,
-                sky_light,
+                sky.light,
                 0.0,
             ],
             screen: [self.config.width as f32, self.config.height as f32, 0.0, 0.0],
+            // The sky shader mixes in gamma space, like the fixed-function
+            // pipeline, and converts the result itself.
+            sky_color: [sky.color[0], sky.color[1], sky.color[2], 1.0],
+            fog_srgb: [sky.fog[0], sky.fog[1], sky.fog[2], 1.0],
+            forward: [forward[0], forward[1], forward[2], 0.0],
+            right: [right[0], right[1], right[2], 0.0],
+            up: [up[0], up[1], up[2], 0.0],
+            proj: [
+                (camera.fov.to_radians() * 0.5).tan(),
+                camera.aspect,
+                0.0,
+                0.0,
+            ],
         };
+        self.sky = sky;
         self.queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
 
         for batch in &self.hud_batches {
@@ -914,9 +1103,16 @@ impl Renderer {
 
     }
 
+    /// Replaces the cloud layer for this frame. Vertices are world-space; the
+    /// shader makes them camera-relative.
+    pub fn set_cloud_vertices(&mut self, vertices: &[Vertex]) {
+        self.cloud_vertices.clear();
+        self.cloud_vertices.extend_from_slice(vertices);
+    }
+
     /// Draws one frame: world then HUD.
-    pub fn render(&mut self, camera: &Camera, sky_color: [f32; 3], sky_light: f32) {
-        self.prepare_frame(camera, sky_color, sky_light);
+    pub fn render(&mut self, camera: &Camera, sky: Sky) {
+        self.prepare_frame(camera, sky);
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
@@ -934,7 +1130,7 @@ impl Renderer {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
-        self.encode_world_and_hud(&mut encoder, &view, camera, sky_color);
+        self.encode_world_and_hud(&mut encoder, &view, camera, sky);
 
         self.queue.submit(Some(encoder.finish()));
         // A `SurfaceTexture` that is dropped without `present` is *discarded*,
@@ -960,7 +1156,7 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         view: &wgpu::TextureView,
         camera: &Camera,
-        sky_color: [f32; 3],
+        sky: Sky,
     ) {
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -971,9 +1167,9 @@ impl Renderer {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: crate::srgb_to_linear(sky_color[0]) as f64,
-                            g: crate::srgb_to_linear(sky_color[1]) as f64,
-                            b: crate::srgb_to_linear(sky_color[2]) as f64,
+                            r: crate::srgb_to_linear(sky.fog[0]) as f64,
+                            g: crate::srgb_to_linear(sky.fog[1]) as f64,
+                            b: crate::srgb_to_linear(sky.fog[2]) as f64,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -992,8 +1188,27 @@ impl Renderer {
                 multiview_mask: None,
             });
 
+            // Sky first: one triangle covering the view, no depth.
+            pass.set_pipeline(&self.sky_pipeline);
+            pass.set_bind_group(0, &self.chunk_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+
             pass.set_pipeline(&self.chunk_pipeline);
             pass.set_bind_group(0, &self.chunk_bind_group, &[]);
+
+            // The cloud layer sits behind the terrain in depth, so it can be
+            // drawn before it.
+            if !self.cloud_vertices.is_empty() {
+                self.queue.write_buffer(
+                    &self.cloud_buffer,
+                    0,
+                    bytemuck::cast_slice(&self.cloud_vertices),
+                );
+                pass.set_bind_group(0, &self.cloud_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.cloud_buffer.slice(..));
+                pass.draw(0..self.cloud_vertices.len() as u32, 0..1);
+                pass.set_bind_group(0, &self.chunk_bind_group, &[]);
+            }
 
             let frustum = camera.frustum();
             for mesh in self.meshes.values() {
@@ -1008,34 +1223,34 @@ impl Renderer {
             // Selection outline uses the block atlas' white cell.
             if !self.outline_vertices.is_empty() {
                 self.queue.write_buffer(
-                    &self.entity_buffer,
+                    &self.outline_buffer,
                     0,
                     bytemuck::cast_slice(&self.outline_vertices),
                 );
-                pass.set_vertex_buffer(0, self.entity_buffer.slice(..));
+                pass.set_vertex_buffer(0, self.outline_buffer.slice(..));
                 pass.draw(0..self.outline_vertices.len() as u32, 0..1);
             }
 
             // Held block and item, drawn last so they sit over the terrain.
             if !self.held_block_vertices.is_empty() {
                 self.queue.write_buffer(
-                    &self.entity_buffer,
+                    &self.held_block_buffer,
                     0,
                     bytemuck::cast_slice(&self.held_block_vertices),
                 );
                 pass.set_bind_group(0, &self.chunk_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.entity_buffer.slice(..));
+                pass.set_vertex_buffer(0, self.held_block_buffer.slice(..));
                 pass.draw(0..self.held_block_vertices.len() as u32, 0..1);
             }
 
             if !self.held_item_vertices.is_empty() {
                 self.queue.write_buffer(
-                    &self.entity_buffer,
+                    &self.held_item_buffer,
                     0,
                     bytemuck::cast_slice(&self.held_item_vertices),
                 );
                 pass.set_bind_group(0, &self.item_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.entity_buffer.slice(..));
+                pass.set_vertex_buffer(0, self.held_item_buffer.slice(..));
                 pass.draw(0..self.held_item_vertices.len() as u32, 0..1);
             }
 
@@ -1100,8 +1315,7 @@ impl Renderer {
         &mut self,
         path: &std::path::Path,
         camera: &Camera,
-        sky_color: [f32; 3],
-        sky_light: f32,
+        sky: Sky,
     ) -> Result<(), String> {
         let (width, height) = (self.config.width, self.config.height);
         let format = self.config.format;
@@ -1118,12 +1332,12 @@ impl Renderer {
         });
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
-        self.prepare_frame(camera, sky_color, sky_light);
+        self.prepare_frame(camera, sky);
 
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("capture"),
         });
-        self.encode_world_and_hud(&mut encoder, &view, camera, sky_color);
+        self.encode_world_and_hud(&mut encoder, &view, camera, sky);
 
         // Readback rows must be aligned to 256 bytes.
         let unpadded = width * 4;

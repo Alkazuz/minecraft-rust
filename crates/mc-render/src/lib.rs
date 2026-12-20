@@ -13,7 +13,7 @@ pub use atlas::{Atlas, GuiAtlas, ItemAtlas};
 pub use camera::Camera;
 pub use font::{Font, Glyph};
 pub use mesher::{mesh_section, SectionMesh, Vertex};
-pub use renderer::{HudTexture, HudVertex, Renderer};
+pub use renderer::{HudTexture, HudVertex, Renderer, Sky};
 
 /// Converts one sRGB-encoded colour channel to linear space.
 ///
