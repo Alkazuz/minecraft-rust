@@ -208,18 +208,20 @@ impl EntityMotion {
             }
         }
 
-        // Collision candidates are collected once against the swept box.
-        let swept = self.bounding_box().add_coord(x, y, z);
+        // `Entity.moveEntity`, line by line: collect the boxes for the swept
+        // box once, then resolve Y, X and Z against the boxes that are actually
+        // in the way.
+        let start_bb = self.bounding_box();
+        let swept = start_bb.add_coord(x, y, z);
         let mut boxes: Vec<Aabb> = Vec::with_capacity(32);
         world.colliding_boxes(&swept, &mut boxes);
 
-        let start_bb = self.bounding_box();
         for b in &boxes {
             y = b.calculate_y_offset(&self.bounding_box(), y);
         }
         let bb = self.bounding_box().offset(0.0, y, 0.0);
         self.reset_position_to_bb(&bb);
-        let hit_ground_or_falling = self.on_ground || (d4 != y && d4 < 0.0);
+        let stepped = self.on_ground || (d4 != y && d4 < 0.0);
 
         for b in &boxes {
             x = b.calculate_x_offset(&self.bounding_box(), x);
@@ -233,80 +235,67 @@ impl EntityMotion {
         let bb = self.bounding_box().offset(0.0, 0.0, z);
         self.reset_position_to_bb(&bb);
 
-        if self.step_height > 0.0 && hit_ground_or_falling && (d3 != x || d5 != z) {
-            let saved_x = x;
-            let saved_y = y;
-            let saved_z = z;
-            let saved_bb = self.bounding_box();
+        if self.step_height > 0.0 && stepped && (d3 != x || d5 != z) {
+            // Remember the clipped move, retry from the original box with a
+            // step up, and keep whichever result travelled further.
+            let clipped_x = x;
+            let clipped_y = y;
+            let clipped_z = z;
+            let clipped_bb = self.bounding_box();
 
-            // Retry the move from the original box with a step-up first.
             self.reset_position_to_bb(&start_bb);
             y = self.step_height as f64;
-
             let step_swept = self.bounding_box().add_coord(d3, y, d5);
             let mut step_boxes: Vec<Aabb> = Vec::with_capacity(32);
             world.colliding_boxes(&step_swept, &mut step_boxes);
 
-            let base_bb = self.bounding_box();
-            let mut probe = base_bb.add_coord(d3, 0.0, d5);
-
-            let mut y_a = y;
-            let saved_base = probe;
+            // First candidate: step up, then move.
+            let base = self.bounding_box();
+            let sweep = base.add_coord(d3, 0.0, d5);
+            let mut up = y;
             for b in &step_boxes {
-                y_a = b.calculate_y_offset(&probe, y_a);
+                up = b.calculate_y_offset(&sweep, up);
             }
-            probe = probe.offset(0.0, y_a, 0.0);
-            let _ = saved_base;
-
-            let mut x_a = d3;
+            let mut candidate_a = base.offset(0.0, up, 0.0);
+            let mut ax = d3;
             for b in &step_boxes {
-                x_a = b.calculate_x_offset(&probe, x_a);
+                ax = b.calculate_x_offset(&candidate_a, ax);
             }
-            probe = probe.offset(x_a, 0.0, 0.0);
-
-            let mut z_a = d5;
+            candidate_a = candidate_a.offset(ax, 0.0, 0.0);
+            let mut az = d5;
             for b in &step_boxes {
-                z_a = b.calculate_z_offset(&probe, z_a);
+                az = b.calculate_z_offset(&candidate_a, az);
             }
-            probe = probe.offset(0.0, 0.0, z_a);
+            candidate_a = candidate_a.offset(0.0, 0.0, az);
 
-            let bb_a = probe;
-
-            // Second candidate: move on the local axis first, then step up.
-            let mut probe_b = base_bb;
-            let mut y_b = y;
+            // Second candidate: move on the ground plane first, then step up.
+            let mut candidate_b = self.bounding_box();
+            let mut up_b = y;
             for b in &step_boxes {
-                y_b = b.calculate_y_offset(&probe_b, y_b);
+                up_b = b.calculate_y_offset(&candidate_b, up_b);
             }
-            probe_b = probe_b.offset(0.0, y_b, 0.0);
-
-            let mut x_b = d3;
+            candidate_b = candidate_b.offset(0.0, up_b, 0.0);
+            let mut bx = d3;
             for b in &step_boxes {
-                x_b = b.calculate_x_offset(&probe_b, x_b);
+                bx = b.calculate_x_offset(&candidate_b, bx);
             }
-            probe_b = probe_b.offset(x_b, 0.0, 0.0);
-
-            let mut z_b = d5;
+            candidate_b = candidate_b.offset(bx, 0.0, 0.0);
+            let mut bz = d5;
             for b in &step_boxes {
-                z_b = b.calculate_z_offset(&probe_b, z_b);
+                bz = b.calculate_z_offset(&candidate_b, bz);
             }
-            probe_b = probe_b.offset(0.0, 0.0, z_b);
+            candidate_b = candidate_b.offset(0.0, 0.0, bz);
 
-            let bb_b = probe_b;
-
-            let dist_a = x_a * x_a + z_a * z_a;
-            let dist_b = x_b * x_b + z_b * z_b;
-
-            if dist_a > dist_b {
-                x = x_a;
-                z = z_a;
-                y = -y_a;
-                self.reset_position_to_bb(&bb_a);
+            if ax * ax + az * az > bx * bx + bz * bz {
+                x = ax;
+                z = az;
+                y = -up;
+                self.reset_position_to_bb(&candidate_a);
             } else {
-                x = x_b;
-                z = z_b;
-                y = -y_b;
-                self.reset_position_to_bb(&bb_b);
+                x = bx;
+                z = bz;
+                y = -up_b;
+                self.reset_position_to_bb(&candidate_b);
             }
 
             for b in &step_boxes {
@@ -315,16 +304,14 @@ impl EntityMotion {
             let bb = self.bounding_box().offset(0.0, y, 0.0);
             self.reset_position_to_bb(&bb);
 
-            // Keep whichever move actually travelled further.
-            if saved_x * saved_x + saved_z * saved_z >= x * x + z * z {
-                x = saved_x;
-                y = saved_y;
-                z = saved_z;
-                self.reset_position_to_bb(&saved_bb);
+            if clipped_x * clipped_x + clipped_z * clipped_z >= x * x + z * z {
+                x = clipped_x;
+                y = clipped_y;
+                z = clipped_z;
+                self.reset_position_to_bb(&clipped_bb);
             }
         }
 
-        // Collision flags and motion zeroing (mirrors the vanilla tail).
         self.collided_horizontally = d3 != x || d5 != z;
         self.collided_vertically = d4 != y;
         self.on_ground = self.collided_vertically && d4 < 0.0;
@@ -605,6 +592,32 @@ mod tests {
             (entity.pos[1] - 16.0).abs() < 1e-9,
             "expected to stand on y=16, got {}",
             entity.pos[1]
+        );
+    }
+
+    #[test]
+    fn walls_stop_the_player() {
+        // A stone wall one block thick in front of the player (+Z direction).
+        let world = flat_world();
+        for y in 16..19 {
+            for x in 0..16 {
+                world.set_state(x, y, 12, (1u16 << 4) | 0);
+            }
+        }
+
+        let mut entity = EntityMotion::default();
+        entity.set_position(8.5, 16.0, 10.5);
+        entity.on_ground = true;
+
+        for _ in 0..60 {
+            tick(&world, &mut entity, 1.0, false);
+        }
+
+        // The body is 0.6 wide, so the closest legal position is 12.0 - 0.3.
+        assert!(
+            (entity.pos[2] - 11.7).abs() < 1e-9,
+            "expected to stop at z=11.7, got {}",
+            entity.pos[2]
         );
     }
 

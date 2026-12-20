@@ -208,7 +208,8 @@ impl ApplicationHandler for App {
             show_debug: true,
             keys: HashSet::new(),
             grabbed: false,
-            sensitivity: 0.12,
+            // Vanilla's default slider position (50%).
+            sensitivity: 0.5,
             fps_counter: perf::FpsCounter::default(),
             frame_started: Instant::now(),
             reported_meshes: false,
@@ -275,6 +276,10 @@ impl ApplicationHandler for App {
                     MouseButton::Right => state.game.use_item = pressed,
                     _ => {}
                 }
+                // Clicking with a free cursor captures it, like vanilla.
+                if pressed && !state.grabbed {
+                    state.grab_mouse(true);
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 if state.grabbed {
@@ -295,6 +300,10 @@ impl ApplicationHandler for App {
                     state.grab_mouse(false);
                     state.game.attack = false;
                     state.game.use_item = false;
+                } else if state.chat_input.is_none() && !state.game.window_open() {
+                    // The grab is refused while the window has no focus, so it
+                    // has to be taken again when focus comes back.
+                    state.grab_mouse(true);
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -312,11 +321,13 @@ impl ApplicationHandler for App {
     ) {
         let Some(state) = self.state.as_mut() else { return };
         if let DeviceEvent::MouseMotion { delta } = event {
-            if state.grabbed && state.chat_input.is_none() {
-                state.camera.yaw += delta.0 as f32 * state.sensitivity;
-                state.camera.pitch += delta.1 as f32 * state.sensitivity;
-                state.camera.pitch = state.camera.pitch.clamp(-90.0, 90.0);
-                state.camera.yaw = state.camera.yaw.rem_euclid(360.0);
+            if state.grabbed && state.chat_input.is_none() && !state.game.window_open() {
+                // `EntityRenderer.updateCameraAndRender`: the raw delta is
+                // scaled by the sensitivity slider and handed to
+                // `EntityLivingBase.setAngles`.
+                let f = state.sensitivity * 0.6 + 0.2;
+                let scale = f * f * f * 8.0;
+                state.game.player.turn(delta.0 as f32 * scale, delta.1 as f32 * scale);
             }
         }
     }
@@ -332,12 +343,20 @@ impl ApplicationHandler for App {
 
 impl State {
     fn grab_mouse(&mut self, grab: bool) {
-        self.grabbed = grab;
         if grab {
-            let _ = self.window.set_cursor_grab(CursorGrabMode::Locked);
-            self.window.set_cursor_visible(false);
+            // Windows only honours a grab while the window has focus, and some
+            // backends refuse `Locked`; fall back to confining the cursor so
+            // the camera still turns.
+            let ok = self.window.set_cursor_grab(CursorGrabMode::Locked).is_ok()
+                || self.window.set_cursor_grab(CursorGrabMode::Confined).is_ok();
+            self.grabbed = ok;
+            self.window.set_cursor_visible(!ok);
+            if !ok {
+                log::warn!("cursor grab refused; click the window to capture the mouse");
+            }
         } else {
             let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+            self.grabbed = false;
             self.window.set_cursor_visible(true);
         }
     }
@@ -543,16 +562,23 @@ impl State {
 
         self.renderer.update_animations(self.fps_counter.elapsed_ms());
 
-        // Camera follows the player's eye.
+        // Camera follows the player's eye, interpolated between ticks like
+        // vanilla: without the partial-tick blend the whole world moves in 20
+        // discrete steps per second and looks like 20 fps.
+        let partial = self.timer.render_partial_ticks;
         let player = &self.game.player;
         let eye = player.eye_height();
+        let pos = player.motion.pos;
+        let prev = player.prev_pos;
+        let blend = partial as f64;
         self.camera.pos = [
-            player.motion.pos[0],
-            player.motion.pos[1] + eye,
-            player.motion.pos[2],
+            prev[0] + (pos[0] - prev[0]) * blend,
+            prev[1] + (pos[1] - prev[1]) * blend + eye,
+            prev[2] + (pos[2] - prev[2]) * blend,
         ];
-        self.camera.yaw = player.motion.yaw;
-        self.camera.pitch = player.motion.pitch;
+        self.camera.yaw = player.prev_yaw + (player.motion.yaw - player.prev_yaw) * partial;
+        self.camera.pitch =
+            player.prev_pitch + (player.motion.pitch - player.prev_pitch) * partial;
         if let Some((yaw, pitch)) = self.look {
             self.camera.yaw = yaw;
             self.camera.pitch = pitch;
@@ -560,7 +586,6 @@ impl State {
         self.camera.update();
 
         // Entity and selection geometry for this frame.
-        let partial = self.timer.render_partial_ticks;
         let camera_pos = self.camera.pos;
         let mut entities = self.game.build_entity_geometry(camera_pos, partial);
         let (mut held_block, mut held_item, mut held_arm) =

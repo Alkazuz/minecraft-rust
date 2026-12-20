@@ -98,6 +98,18 @@ impl Player {
         self.position_update_ticks = 0;
     }
 
+    /// `EntityLivingBase.setAngles`: the mouse turns the player, and the
+    /// camera follows the player's rotation every frame.
+    pub fn turn(&mut self, yaw: f32, pitch: f32) {
+        let before_pitch = self.motion.pitch;
+        let before_yaw = self.motion.yaw;
+        self.motion.yaw += yaw * 0.15;
+        self.motion.pitch -= pitch * 0.15;
+        self.motion.pitch = self.motion.pitch.clamp(-90.0, 90.0);
+        self.prev_pitch += self.motion.pitch - before_pitch;
+        self.prev_yaw += self.motion.yaw - before_yaw;
+    }
+
     /// Runs one client tick. Packets are appended to `out` in the same order
     /// vanilla sends them.
     pub fn tick(&mut self, world: &World, out: &mut Vec<Serverbound>) {

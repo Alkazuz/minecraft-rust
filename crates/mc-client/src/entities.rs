@@ -204,8 +204,10 @@ struct Part {
     size: [f32; 3],
     /// Texture origin of the standard "box unwrap" layout.
     uv: [f32; 2],
-    /// Rotation around the X axis in radians (limbs swing while walking).
+    /// Rotation around the X axis in degrees (limbs swing while walking).
     swing: f32,
+    /// Extra rotation around the Y axis, used by the head.
+    turn: f32,
     /// Pivot for the swing rotation, in model space.
     pivot: [f32; 3],
 }
@@ -236,12 +238,13 @@ pub fn emit_entity(
         let pz = entity.pos[2];
 
         let yaw = entity.yaw + wrap_180(entity.target_yaw - entity.yaw) * partial_ticks;
-        let swing = entity.limb_swing * 360.0;
+        let swing = entity.limb_swing;
+        let head_yaw = wrap_180(entity.head_yaw - yaw);
 
         match &entity.kind {
             EntityKind::Player { .. } => {
                 if let Some(skin) = skins.get("steve") {
-                    emit_humanoid(out, skin, px, py, pz, yaw, swing, entity.limb_amount);
+                    emit_humanoid(out, skin, px, py, pz, yaw, swing, entity.limb_amount, head_yaw);
                 }
             }
             EntityKind::Mob { mob_type, .. } => {
@@ -269,28 +272,35 @@ fn emit_humanoid(
     yaw: f32,
     swing: f32,
     amount: f32,
+    head_yaw: f32,
 ) {
-    let scale = 1.0 / 16.0;
+    // `RendererLivingEntity.doRender` scales every living model by 0.9375, so a
+    // 32-unit model stands 1.875 blocks tall instead of 2.
+    let scale = (1.0 / 16.0) * 0.9375;
     let origin = [x as f32, y as f32, z as f32];
     let yaw_rad = yaw.to_radians();
 
-    let limb = amount * 40.0;
+    // `ModelBiped.setRotationAngles`: arms and legs swing out of phase.
+    let phase = (swing * 0.6662).sin_cos();
+    let (sin_s, cos_s) = phase;
+    let arm_r = (cos_s * amount * 57.29578).max(-60.0).min(60.0);
+    let arm_l = (-cos_s * amount * 57.29578).max(-60.0).min(60.0);
+    let _ = sin_s;
     let parts = [
-        // head: 8x8x8 at the top, no swing
-        Part { centre: [0.0, 28.0, 0.0], size: [8.0, 8.0, 8.0], uv: [0.0, 0.0], swing: 0.0, pivot: [0.0, 24.0, 0.0] },
+        // head: 8x8x8 at the top, turned towards where the entity is looking
+        Part { centre: [0.0, 28.0, 0.0], size: [8.0, 8.0, 8.0], uv: [0.0, 0.0], swing: 0.0, turn: head_yaw, pivot: [0.0, 24.0, 0.0] },
         // body: 8x12x4
-        Part { centre: [0.0, 18.0, 0.0], size: [8.0, 12.0, 4.0], uv: [16.0, 16.0], swing: 0.0, pivot: [0.0, 24.0, 0.0] },
+        Part { centre: [0.0, 18.0, 0.0], size: [8.0, 12.0, 4.0], uv: [16.0, 16.0], swing: 0.0, turn: 0.0, pivot: [0.0, 24.0, 0.0] },
         // right arm
-        Part { centre: [-6.0, 18.0, 0.0], size: [4.0, 12.0, 4.0], uv: [40.0, 16.0], swing: limb, pivot: [-6.0, 22.0, 0.0] },
+        Part { centre: [-6.0, 18.0, 0.0], size: [4.0, 12.0, 4.0], uv: [40.0, 16.0], swing: arm_r, turn: 0.0, pivot: [-6.0, 22.0, 0.0] },
         // left arm
-        Part { centre: [6.0, 18.0, 0.0], size: [4.0, 12.0, 4.0], uv: [32.0, 48.0], swing: -limb, pivot: [6.0, 22.0, 0.0] },
+        Part { centre: [6.0, 18.0, 0.0], size: [4.0, 12.0, 4.0], uv: [32.0, 48.0], swing: arm_l, turn: 0.0, pivot: [6.0, 22.0, 0.0] },
         // right leg
-        Part { centre: [-2.0, 6.0, 0.0], size: [4.0, 12.0, 4.0], uv: [0.0, 16.0], swing: -limb, pivot: [-2.0, 12.0, 0.0] },
+        Part { centre: [-2.0, 6.0, 0.0], size: [4.0, 12.0, 4.0], uv: [0.0, 16.0], swing: arm_l, turn: 0.0, pivot: [-2.0, 12.0, 0.0] },
         // left leg
-        Part { centre: [2.0, 6.0, 0.0], size: [4.0, 12.0, 4.0], uv: [16.0, 48.0], swing: limb, pivot: [2.0, 12.0, 0.0] },
+        Part { centre: [2.0, 6.0, 0.0], size: [4.0, 12.0, 4.0], uv: [16.0, 48.0], swing: arm_r, turn: 0.0, pivot: [2.0, 12.0, 0.0] },
     ];
 
-    let _ = swing;
     for part in &parts {
         emit_part(out, skin, origin, yaw_rad, scale, part);
     }
@@ -308,19 +318,19 @@ fn emit_quadruped(
     amount: f32,
     scale_mul: f32,
 ) {
-    let scale = (1.0 / 16.0) * scale_mul;
+    let scale = (1.0 / 16.0) * scale_mul * 0.9375;
     let origin = [x as f32, y as f32, z as f32];
     let yaw_rad = yaw.to_radians();
     let limb = amount * 45.0;
     let _ = swing;
 
     let parts = [
-        Part { centre: [0.0, 14.0, 0.0], size: [8.0, 8.0, 16.0], uv: [28.0, 8.0], swing: 0.0, pivot: [0.0, 14.0, 0.0] },
-        Part { centre: [0.0, 17.0, -10.0], size: [8.0, 8.0, 8.0], uv: [0.0, 0.0], swing: 0.0, pivot: [0.0, 17.0, -6.0] },
-        Part { centre: [-3.0, 6.0, -6.0], size: [4.0, 12.0, 4.0], uv: [0.0, 16.0], swing: limb, pivot: [-3.0, 12.0, -6.0] },
-        Part { centre: [3.0, 6.0, -6.0], size: [4.0, 12.0, 4.0], uv: [0.0, 16.0], swing: -limb, pivot: [3.0, 12.0, -6.0] },
-        Part { centre: [-3.0, 6.0, 6.0], size: [4.0, 12.0, 4.0], uv: [0.0, 16.0], swing: -limb, pivot: [-3.0, 12.0, 6.0] },
-        Part { centre: [3.0, 6.0, 6.0], size: [4.0, 12.0, 4.0], uv: [0.0, 16.0], swing: limb, pivot: [3.0, 12.0, 6.0] },
+        Part { centre: [0.0, 14.0, 0.0], size: [8.0, 8.0, 16.0], uv: [28.0, 8.0], swing: 0.0, turn: 0.0, pivot: [0.0, 14.0, 0.0] },
+        Part { centre: [0.0, 17.0, -10.0], size: [8.0, 8.0, 8.0], uv: [0.0, 0.0], swing: 0.0, turn: 0.0, pivot: [0.0, 17.0, -6.0] },
+        Part { centre: [-3.0, 6.0, -6.0], size: [4.0, 12.0, 4.0], uv: [0.0, 16.0], swing: limb, turn: 0.0, pivot: [-3.0, 12.0, -6.0] },
+        Part { centre: [3.0, 6.0, -6.0], size: [4.0, 12.0, 4.0], uv: [0.0, 16.0], swing: -limb, turn: 0.0, pivot: [3.0, 12.0, -6.0] },
+        Part { centre: [-3.0, 6.0, 6.0], size: [4.0, 12.0, 4.0], uv: [0.0, 16.0], swing: -limb, turn: 0.0, pivot: [-3.0, 12.0, 6.0] },
+        Part { centre: [3.0, 6.0, 6.0], size: [4.0, 12.0, 4.0], uv: [0.0, 16.0], swing: limb, turn: 0.0, pivot: [3.0, 12.0, 6.0] },
     ];
 
     for part in &parts {
@@ -361,10 +371,19 @@ fn emit_part(out: &mut Vec<Vertex>, skin: &Skin, origin: [f32; 3], yaw: f32, sca
 
     let (sin_yaw, cos_yaw) = (yaw.sin(), yaw.cos());
     let (sin_swing, cos_swing) = (part.swing.to_radians().sin(), part.swing.to_radians().cos());
+    let (sin_turn, cos_turn) = (part.turn.to_radians().sin(), part.turn.to_radians().cos());
 
     // Rotate a model-space point: swing around the pivot (X axis), then yaw.
     let transform = |p: [f32; 3]| -> [f32; 3] {
-        let local = [p[0] - part.pivot[0], p[1] - part.pivot[1], p[2] - part.pivot[2]];
+        let mut local = [p[0] - part.pivot[0], p[1] - part.pivot[1], p[2] - part.pivot[2]];
+        // Head turn around the pivot's Y axis.
+        if part.turn != 0.0 {
+            local = [
+                local[0] * cos_turn + local[2] * sin_turn,
+                local[1],
+                -local[0] * sin_turn + local[2] * cos_turn,
+            ];
+        }
         // Swing around the pivot's X axis.
         let y1 = local[1] * cos_swing - local[2] * sin_swing;
         let z1 = local[1] * sin_swing + local[2] * cos_swing;
