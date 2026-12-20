@@ -107,6 +107,11 @@ pub struct DebugStats {
     pub on_ground: bool,
     pub server: String,
     pub username: String,
+    pub world_time: i64,
+    pub sun: f32,
+    pub gamma: f32,
+    /// False when the server froze the daylight cycle.
+    pub daylight_cycle: bool,
 }
 
 pub fn draw_debug(renderer: &mut Renderer, stats: &DebugStats, theme: &HudTheme) {
@@ -131,7 +136,15 @@ pub fn draw_debug(renderer: &mut Renderer, stats: &DebugStats, theme: &HudTheme)
             "Tick {}   view {}   sprint {}   fly {}   ground {}",
             stats.tick, stats.view_distance, stats.sprinting, stats.flying, stats.on_ground
         ),
-        format!("{} @ {}", stats.username, stats.server),
+        format!(
+            "Time {} ({}) (sun {:.2}, gamma {:.1})   {} @ {}",
+            stats.world_time.rem_euclid(24000),
+            if stats.daylight_cycle { "cycle" } else { "frozen" },
+            stats.sun,
+            stats.gamma,
+            stats.username,
+            stats.server
+        ),
     ];
 
     let padding = 4.0;

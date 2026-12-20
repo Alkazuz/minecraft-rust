@@ -163,6 +163,7 @@ impl ApplicationHandler for App {
 
         if self.args.demo_items {
             game.fill_demo_inventory();
+            game.spawn_demo_items();
         }
         if self.args.open_inventory {
             game.open_player_inventory();
@@ -542,7 +543,14 @@ impl State {
         let partial = self.timer.render_partial_ticks;
         let camera_pos = self.camera.pos;
         let mut entities = self.game.build_entity_geometry(camera_pos, partial);
-        let (held_block, held_item, mut held_arm) = self.game.build_held_item(camera_pos);
+        let (mut held_block, mut held_item, mut held_arm) =
+            self.game.build_held_item(camera_pos);
+        self.game.build_item_entities(
+            camera_pos,
+            &mut held_block,
+            &mut held_item,
+            self.game.tick_count,
+        );
         entities.append(&mut held_arm);
         self.renderer.set_entity_vertices(entities);
         self.renderer.set_held_vertices(held_block, held_item);
@@ -588,6 +596,10 @@ impl State {
                 on_ground: player.motion.on_ground,
                 server: self.game.server_address.clone(),
                 username: self.game.username.clone(),
+                world_time: self.game.world_time,
+                sun: self.game.sun_brightness(),
+                gamma: self.game.gamma,
+                daylight_cycle: self.game.daylight_cycle,
             };
             hud::draw_debug(&mut self.renderer, &stats, &self.theme);
         }

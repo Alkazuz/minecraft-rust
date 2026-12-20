@@ -40,6 +40,10 @@ pub struct RemoteEntity {
     /// Client-side animation phase for the walk cycle.
     pub limb_swing: f32,
     pub limb_amount: f32,
+    /// Stack carried by a dropped item or a falling block.
+    pub item: Option<mc_proto::packet::Slot>,
+    /// Custom name from the metadata, shown as a name tag.
+    pub name: Option<String>,
 }
 
 impl RemoteEntity {
@@ -61,6 +65,8 @@ impl RemoteEntity {
             seen_this_tick: false,
             limb_swing: 0.0,
             limb_amount: 0.0,
+            item: None,
+            name: None,
         }
     }
 
@@ -124,6 +130,10 @@ pub struct EntityStore {
 }
 
 impl EntityStore {
+    pub fn iter(&self) -> impl Iterator<Item = &RemoteEntity> {
+        self.entities.values()
+    }
+
     pub fn get(&self, id: i32) -> Option<&RemoteEntity> {
         self.entities.get(&id)
     }
@@ -240,11 +250,9 @@ pub fn emit_entity(
                     emit_quadruped(out, skin, px, py, pz, yaw, swing, entity.limb_amount, scale);
                 }
             }
-            EntityKind::Object { object_type } => {
-                if let Some(skin) = skins.get("steve") {
-                    let _ = object_type;
-                    emit_item_cube(out, skin, px, py, pz, yaw);
-                }
+            EntityKind::Object { .. } => {
+                // Dropped items and other objects carry their own texture: they
+                // are drawn by `emit_dropped_item` with the block or item atlas.
             }
             EntityKind::Other => {}
         }
@@ -320,19 +328,6 @@ fn emit_quadruped(
     }
 }
 
-/// Small spinning cube for dropped items/objects.
-fn emit_item_cube(out: &mut Vec<Vertex>, skin: &Skin, x: f64, y: f64, z: f64, yaw: f32) {
-    let scale = 4.0 / 16.0;
-    let origin = [x as f32, y as f32 + 0.1, z as f32];
-    let part = Part {
-        centre: [0.0, 0.0, 0.0],
-        size: [4.0, 4.0, 4.0],
-        uv: [0.0, 0.0],
-        swing: 0.0,
-        pivot: [0.0, 0.0, 0.0],
-    };
-    emit_part(out, skin, origin, yaw.to_radians(), scale, &part);
-}
 
 /// Emits the six faces of one model part.
 ///

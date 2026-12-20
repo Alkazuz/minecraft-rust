@@ -62,7 +62,8 @@ impl MeshScheduler {
         atlas: Arc<Atlas>,
         center: (f64, f64),
         view_distance: i32,
-        sky_factor: f32,
+        sun: f32,
+        gamma: f32,
     ) {
         let pcx = (center.0 as i32) >> 4;
         let pcz = (center.1 as i32) >> 4;
@@ -104,7 +105,7 @@ impl MeshScheduler {
             let atlas = atlas.clone();
             let tx = self.tx.clone();
             self.pool.spawn(move || {
-                let mesh = mesh_section(&padded, sy, &atlas, sky_factor);
+                let mesh = mesh_section(&padded, sy, &atlas, sun, gamma);
                 let _ = tx.send(MeshResult { key, revision, mesh });
             });
         }

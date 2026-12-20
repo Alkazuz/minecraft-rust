@@ -5,7 +5,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
 use mc_proto::net::{NetEvent, NetworkHandle};
-use mc_proto::packet::{BulkChunk, Clientbound, Serverbound, Slot};
+use mc_proto::packet::{BulkChunk, Clientbound, MetaValue, Serverbound, Slot};
 use mc_proto::PROTOCOL_VERSION;
 use mc_render::atlas::{GuiAtlas, ItemAtlas, Rect};
 use mc_render::{Atlas, Vertex};
@@ -35,7 +35,13 @@ pub struct Game {
     pub view_distance: i32,
 
     pub tick_count: u64,
+    /// World time as the client sees it: always non-negative. The server marks a
+    /// frozen daylight cycle by sending a negative value, which
+    /// `WorldClient.setWorldTime` turns back into `-time`.
     pub world_time: i64,
+    /// Local `doDaylightCycle` gamerule: when set the client advances
+    /// `world_time` by one every tick, like `WorldClient.tick`.
+    pub daylight_cycle: bool,
     pub sky_light: f32,
     pub chat: Vec<String>,
     pub username: String,
@@ -78,8 +84,10 @@ pub struct Game {
 
     /// Chunks whose mesh must be rebuilt after a block change.
     dirty_sections: Vec<(i32, i32, u8)>,
-    /// Sky light factor the uploaded meshes were lit with.
-    meshed_sky: f32,
+    /// Sun brightness the uploaded meshes were lit with.
+    meshed_sun: f32,
+    /// Brightness slider, the same value vanilla's `gammaSetting` holds.
+    pub gamma: f32,
 }
 
 impl Game {
@@ -100,6 +108,7 @@ impl Game {
             view_distance,
             tick_count: 0,
             world_time: 0,
+            daylight_cycle: true,
             sky_light: 1.0,
             chat: Vec::new(),
             username: String::new(),
@@ -124,7 +133,8 @@ impl Game {
             attack: false,
             use_item: false,
             dirty_sections: Vec::new(),
-            meshed_sky: 1.0,
+            meshed_sun: -1.0,
+            gamma: 1.0,
         }
     }
 
@@ -274,6 +284,27 @@ impl Game {
             if let Some(entry) = self.inventory.get_mut(target) {
                 *entry = Slot { item_id: *id, count: *count, damage: *damage, nbt: vec![0] };
             }
+        }
+    }
+
+    /// Puts a few dropped items in front of the player, so the renderer can be
+    /// checked without a server that hands things out.
+    pub fn spawn_demo_items(&mut self) {
+        let base = self.player.motion.pos;
+        let demo: [(i16, i16); 4] = [(1, 0), (276, 0), (264, 0), (50, 0)];
+        for (index, (id, damage)) in demo.iter().enumerate() {
+            let mut entity = RemoteEntity::new(
+                9000 + index as i32,
+                EntityKind::Object { object_type: 2 },
+                [base[0] - 1.5 + index as f64 * 1.0, base[1], base[2] + 3.0],
+            );
+            entity.item = Some(Slot {
+                item_id: *id,
+                count: 1,
+                damage: *damage,
+                nbt: vec![0],
+            });
+            self.entities.insert(entity);
         }
     }
 
@@ -455,7 +486,16 @@ impl Game {
                 }
             }
             Clientbound::TimeUpdate { world_age, time_of_day } => {
-                self.world_time = time_of_day;
+                // `WorldClient.setWorldTime`: a negative time means the server
+                // froze the daylight cycle. The sign is a flag, not a value —
+                // the real time is its absolute value.
+                if time_of_day < 0 {
+                    self.world_time = -time_of_day;
+                    self.daylight_cycle = false;
+                } else {
+                    self.world_time = time_of_day;
+                    self.daylight_cycle = true;
+                }
                 let _ = world_age;
             }
             Clientbound::UpdateHealth { health, food, saturation } => {
@@ -557,6 +597,18 @@ impl Game {
             Clientbound::EntityVelocity { entity_id, vx, vy, vz } => {
                 if let Some(entity) = self.entities.get_mut(entity_id) {
                     entity.velocity = [vx as f64 / 8000.0, vy as f64 / 8000.0, vz as f64 / 8000.0];
+                }
+            }
+            Clientbound::EntityMetadata { entity_id, entries } => {
+                if let Some(entity) = self.entities.get_mut(entity_id) {
+                    for (index, value) in entries {
+                        match value {
+                            // Slot 10 carries the stack of a dropped item.
+                            MetaValue::Slot(slot) if index == 10 => entity.item = Some(slot),
+                            MetaValue::String(text) if index == 2 => entity.name = Some(text),
+                            _ => {}
+                        }
+                    }
                 }
             }
             Clientbound::DestroyEntities(ids) => {
@@ -667,21 +719,37 @@ impl Game {
         }
     }
 
+    /// Vanilla `World.getSunBrightness(1.0)`: 1.0 at noon, 0.2 at midnight.
+    pub fn sun_brightness(&self) -> f32 {
+        // `WorldProvider.calculateCelestialAngle(worldTime, 1.0F)`. Java's `%`
+        // truncates towards zero, so a negative time would stay negative — but
+        // `set_world_time` already folded the sign into the cycle flag.
+        let i = self.world_time % 24000;
+        let mut angle = (i as f32 + 1.0) / 24000.0 - 0.25;
+        if angle < 0.0 {
+            angle += 1.0;
+        }
+        if angle > 1.0 {
+            angle -= 1.0;
+        }
+        let blended = 1.0 - ((angle * std::f32::consts::PI).cos() + 1.0) * 0.5;
+        angle += (blended - angle) / 3.0;
+
+        let mut brightness = 1.0 - ((angle * std::f32::consts::TAU).cos() * 2.0 + 0.2);
+        brightness = brightness.clamp(0.0, 1.0);
+        brightness = 1.0 - brightness;
+        (brightness * 0.8 + 0.2) * (1.0 - self.world.ambient_darkness)
+    }
+
     fn update_sky(&mut self) {
-        let time = self.world_time.rem_euclid(24000);
-        let mut light = if time < 12000 {
-            1.0
-        } else {
-            let t = (time - 12000) as f32 / 12000.0;
-            (1.0 - t).max(0.0) * 0.9 + 0.1
-        };
-        light *= 1.0 - self.world.ambient_darkness;
-        self.sky_light = light.clamp(0.05, 1.0);
+        let sun = self.sun_brightness();
+        // The clear colour and the fog follow the sky light.
+        self.sky_light = (0.05 + sun * 0.95).clamp(0.05, 1.0);
 
         // Light is baked into the vertex colours, so a change in daylight means
         // the geometry has to be rebuilt.
-        if (self.sky_light - self.meshed_sky).abs() > 0.04 {
-            self.meshed_sky = self.sky_light;
+        if (sun - self.meshed_sun).abs() > 0.02 {
+            self.meshed_sun = sun;
             self.meshes.invalidate_all();
         }
     }
@@ -689,6 +757,10 @@ impl Game {
     /// One 20 Hz tick.
     pub fn tick(&mut self) {
         self.tick_count += 1;
+        // `WorldClient.tick` advances its own clock unless the server froze it.
+        if self.daylight_cycle {
+            self.world_time = self.world_time.wrapping_add(1);
+        }
         self.update_sky();
 
         if self.state != ConnectionState::Playing {
@@ -816,7 +888,8 @@ impl Game {
             self.atlas.clone(),
             center,
             self.view_distance,
-            self.sky_light,
+            self.meshed_sun,
+            self.gamma,
         );
         self.meshes.drain(renderer);
     }
@@ -827,6 +900,42 @@ impl Game {
         let far = (self.view_distance as f64 * 16.0 + 32.0).powi(2);
         entities::emit_entity(&mut vertices, &self.entities, &self.skins, camera, partial_ticks, far);
         vertices
+    }
+
+    /// Geometry of dropped items and falling blocks, split by texture: blocks
+    /// go to the block atlas list, everything else to the item atlas list.
+    pub fn build_item_entities(
+        &self,
+        camera: [f64; 3],
+        block_out: &mut Vec<Vertex>,
+        item_out: &mut Vec<Vertex>,
+        ticks: u64,
+    ) {
+        for entity in self.entities.iter() {
+            let Some(slot) = entity.item.as_ref() else { continue };
+            if slot.is_empty() {
+                continue;
+            }
+            // Items bob and spin on the ground like vanilla.
+            let age = (ticks as f32 * 0.1) + entity.id as f32;
+            let bob = (age).sin() * 0.06 + 0.18;
+            let centre = [entity.pos[0], entity.pos[1] + bob as f64, entity.pos[2]];
+            if slot.item_id < 256 && self.block_is_cube(slot.item_id) {
+                let state = ((slot.item_id as u16) << 4) | (slot.damage as u16 & 0x0F);
+                crate::view_model::emit_cube_at(
+                    block_out,
+                    &self.atlas,
+                    state,
+                    centre,
+                    age,
+                    0.25,
+                );
+            } else if let Some(uv) = self.item_icon_uv(slot.item_id, slot.damage) {
+                crate::view_model::emit_billboard(item_out, uv, centre, camera, 0.4);
+            } else if let Some(uv) = self.block_icon_uv(slot.item_id, slot.damage) {
+                crate::view_model::emit_billboard(item_out, uv, centre, camera, 0.4);
+            }
+        }
     }
 
     /// Geometry of the first-person view model for this frame.

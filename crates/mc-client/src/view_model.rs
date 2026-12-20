@@ -187,3 +187,92 @@ pub fn emit_held_sprite(
         out.push(quad[i]);
     }
 }
+
+/// A floating cube at an arbitrary world position, spinning around Y.
+/// Used for dropped block items.
+pub fn emit_cube_at(
+    out: &mut Vec<Vertex>,
+    atlas: &Atlas,
+    state: u16,
+    centre: [f64; 3],
+    spin: f32,
+    size: f32,
+) {
+    let rects = &atlas.face_rects[(state & 0xFFF) as usize];
+    let half = size * 0.5;
+    let (sin, cos) = spin.sin_cos();
+
+    for face in 0..6 {
+        let rect: Rect = match face {
+            1 => rects[0],
+            0 => rects[1],
+            _ => rects[2],
+        };
+        if rect.w == 0 {
+            continue;
+        }
+        let shade = FACE_SHADE[face];
+        let color = [(shade * 255.0) as u8, (shade * 255.0) as u8, (shade * 255.0) as u8, 255];
+        let uvs = [
+            [rect.u0, rect.v0],
+            [rect.u1, rect.v0],
+            [rect.u1, rect.v1],
+            [rect.u0, rect.v1],
+        ];
+
+        let mut quad = [Vertex { pos: [0.0; 3], uv: [0.0; 2], color: [255; 4] }; 4];
+        for (i, corner) in FACE_CORNERS[face].iter().enumerate() {
+            let x = (corner[0] * 2.0 - 1.0) * half;
+            let y = (corner[1] * 2.0 - 1.0) * half;
+            let z = (corner[2] * 2.0 - 1.0) * half;
+            quad[i] = Vertex {
+                pos: [
+                    centre[0] as f32 + x * cos - z * sin,
+                    centre[1] as f32 + y,
+                    centre[2] as f32 + x * sin + z * cos,
+                ],
+                uv: uvs[i],
+                color,
+            };
+        }
+        for i in [0usize, 1, 2, 0, 2, 3] {
+            out.push(quad[i]);
+        }
+    }
+}
+
+/// A camera-facing quad, for dropped item sprites.
+pub fn emit_billboard(
+    out: &mut Vec<Vertex>,
+    uv: [f32; 4],
+    centre: [f64; 3],
+    camera: [f64; 3],
+    size: f32,
+) {
+    // Face the camera: build the right/up axes on screen.
+    let dx = camera[0] - centre[0];
+    let dz = camera[2] - centre[2];
+    let len = (dx * dx + dz * dz).sqrt().max(0.0001);
+    let right = [(-dz / len) as f32, 0.0, (dx / len) as f32];
+    let up = [0.0f32, 1.0, 0.0];
+    let half = size * 0.5;
+
+    let corners = [(-1.0, 1.0), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)];
+    let uvs = [[uv[0], uv[1]], [uv[2], uv[1]], [uv[2], uv[3]], [uv[0], uv[3]]];
+    let mut quad = [Vertex { pos: [0.0; 3], uv: [0.0; 2], color: [255; 4] }; 4];
+    for (i, (sx, sy)) in corners.iter().enumerate() {
+        let (sx, sy) = (*sx, *sy);
+        quad[i] = Vertex {
+            pos: [
+                centre[0] as f32 + right[0] * sx * half + up[0] * sy * half,
+                centre[1] as f32 + right[1] * sx * half + up[1] * sy * half,
+                centre[2] as f32 + right[2] * sx * half + up[2] * sy * half,
+            ],
+            uv: uvs[i],
+            color: [255, 255, 255, 255],
+        };
+    }
+    for i in [0usize, 1, 2, 0, 2, 3, 2, 1, 0, 3, 2, 0] {
+        out.push(quad[i]);
+    }
+}

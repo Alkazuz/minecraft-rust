@@ -118,6 +118,19 @@ fn skip_tag_body(r: &mut Reader<'_>, tag: u8) -> Result<()> {
     }
 }
 
+/// One entry of an `EntityMetadata` packet.
+#[derive(Debug, Clone)]
+pub enum MetaValue {
+    Byte(i8),
+    Short(i16),
+    Int(i32),
+    Float(f32),
+    String(String),
+    Slot(Slot),
+    Vector([i32; 3]),
+    Rotation([f32; 3]),
+}
+
 /// One chunk inside a `MapChunkBulk` packet.
 #[derive(Debug, Clone)]
 pub struct BulkChunk {
@@ -261,6 +274,10 @@ pub enum Clientbound {
     EntityStatus {
         entity_id: i32,
         status: i8,
+    },
+    EntityMetadata {
+        entity_id: i32,
+        entries: Vec<(u8, MetaValue)>,
     },
     ChunkData {
         x: i32,
@@ -473,6 +490,44 @@ impl Clientbound {
                 entity_id: r.read_i32()?,
                 status: r.read_i8()?,
             },
+            0x1C => {
+                let entity_id = r.read_varint()?;
+                let mut entries = Vec::new();
+                while r.remaining() > 0 {
+                    let index = r.read_u8()?;
+                    if index == 0x7F {
+                        break;
+                    }
+                    let kind = r.read_u8()?;
+                    let value = match kind {
+                        0 => MetaValue::Byte(r.read_i8()?),
+                        1 => MetaValue::Short(r.read_i16()?),
+                        2 => MetaValue::Int(r.read_i32()?),
+                        3 => MetaValue::Float(r.read_f32()?),
+                        4 => MetaValue::String(r.read_string(32767)?),
+                        5 => MetaValue::Slot(Slot::read(r)?),
+                        6 => MetaValue::Vector([
+                            r.read_i32()?,
+                            r.read_i32()?,
+                            r.read_i32()?,
+                        ]),
+                        7 => MetaValue::Rotation([
+                            r.read_f32()?,
+                            r.read_f32()?,
+                            r.read_f32()?,
+                        ]),
+                        other => {
+                            return Err(ProtoError::Malformed(if other > 7 {
+                                "unknown metadata type"
+                            } else {
+                                "bad metadata"
+                            }))
+                        }
+                    };
+                    entries.push((index, value));
+                }
+                Clientbound::EntityMetadata { entity_id, entries }
+            }
             0x21 => {
                 let x = r.read_i32()?;
                 let z = r.read_i32()?;

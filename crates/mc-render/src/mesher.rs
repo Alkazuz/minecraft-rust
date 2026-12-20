@@ -83,30 +83,53 @@ const FACE_BRIGHTNESS: [f32; 6] = [
     0.6, // +X
 ];
 
-/// Vanilla's light brightness table: `1/(4-3v)` maps a 0..1 light level to the
-/// lightmap value the fixed pipeline would sample.
+/// Vanilla's light brightness table: `level/(4-3*level)`, straight out of
+/// `WorldProvider.generateLightBrightnessTable`.
 #[inline]
-fn brightness_table(level: f32) -> f32 {
-    let level = level.clamp(0.0, 1.0);
+fn brightness_table(level: u8) -> f32 {
+    let level = (level.min(15) as f32) / 15.0;
     level / (4.0 - 3.0 * level)
 }
 
-/// Combines sky and block light the way the vanilla lightmap does.
+/// The lightmap colour vanilla computes in `EntityRenderer.updateLightmap`.
 ///
-/// The sun brightness never drops below 0.5 (vanilla's `getSunBrightness`
-/// returns `f1 * 0.5 + 0.5`), and it only scales the sky part of the light:
-/// evening terrain stays readable instead of turning black.
+/// It is a three-channel value: sky light is neutral, torch light is warm, and
+/// after the gamma pass the sky term turns blue at night — which is why vanilla
+/// nights look blue rather than grey.
 #[inline]
-fn smooth_light(block_light: u8, sky_light: u8, sky_factor: f32) -> f32 {
-    let sun = 0.5 + 0.5 * sky_factor.clamp(0.0, 1.0);
-    let sky = brightness_table(sky_light as f32 / 15.0) * (sun * 0.65 + 0.35);
-    let block = brightness_table(block_light as f32 / 15.0);
-    sky.max(block).clamp(0.0, 1.0)
+fn vanilla_light(sky_light: u8, block_light: u8, sun: f32, gamma: f32) -> [f32; 3] {
+    let f1 = sun * 0.95 + 0.05;
+    let f2 = brightness_table(sky_light) * f1;
+    // `torchFlickerX` averages to zero, so the block term keeps its 1.5 gain.
+    let f3 = brightness_table(block_light) * 1.5;
+    let f4 = f2 * (sun * 0.65 + 0.35);
+    let f5 = f4;
+    let f6 = f3 * ((f3 * 0.6 + 0.4) * 0.6 + 0.4);
+    let f7 = f3 * (f3 * f3 * 0.6 + 0.4);
+
+    let mut rgb = [f4 + f3, f5 + f6, f2 + f7];
+    for channel in &mut rgb {
+        *channel = *channel * 0.96 + 0.03;
+    }
+    // Brightness slider: vanilla applies `1 - (1-c)^4` blended by the setting.
+    if gamma > 0.0 {
+        for channel in &mut rgb {
+            let inv = 1.0 - *channel;
+            let curve = 1.0 - inv * inv * inv * inv;
+            *channel = *channel * (1.0 - gamma) + curve * gamma;
+        }
+    }
+    for channel in &mut rgb {
+        *channel = (*channel * 0.96 + 0.03).clamp(0.0, 1.0);
+    }
+    rgb
 }
 
 struct MeshContext<'a> {
     atlas: &'a Atlas,
-    sky_factor: f32,
+    /// Sun brightness (0.2 at night, 1.0 at noon) and the brightness slider.
+    sun: f32,
+    gamma: f32,
 }
 
 impl MeshContext<'_> {
@@ -121,9 +144,10 @@ pub fn mesh_section(
     padded: &PaddedSection,
     sy: usize,
     atlas: &Atlas,
-    sky_factor: f32,
+    sun: f32,
+    gamma: f32,
 ) -> SectionMesh {
-    let ctx = MeshContext { atlas, sky_factor };
+    let ctx = MeshContext { atlas, sun, gamma };
     let mut mesh = SectionMesh {
         vertices: Vec::with_capacity(4096),
         indices: Vec::with_capacity(6144),
@@ -272,16 +296,20 @@ fn emit_boxes(
                 let uv = map_uv(&texture, u, v);
 
                 // Smooth lighting samples on the outside of the face.
-                let (light, ao) = corner_light(padded, x, y, z, normal, tangents, corner, ctx.sky_factor);
-                // Vanilla multiplies the texture by light and biome tint in
-                // gamma space; our texture sampling is linear, so the product
-                // is converted to linear here and comes back out correctly
-                // encoded by the sRGB target.
-                let brightness = light * ao * FACE_BRIGHTNESS[face];
+                let (light, ao) = corner_light(
+                    padded, x, y, z, normal, tangents, corner, ctx.sun, ctx.gamma,
+                );
+                // Vanilla multiplies the texture by the lightmap colour and the
+                // biome tint in gamma space; our sampling is linear, so the
+                // product is converted here and the sRGB target re-encodes it.
+                let shade = ao * FACE_BRIGHTNESS[face];
                 let color = [
-                    (crate::srgb_to_linear(tint[0] * brightness) * 255.0).clamp(0.0, 255.0) as u8,
-                    (crate::srgb_to_linear(tint[1] * brightness) * 255.0).clamp(0.0, 255.0) as u8,
-                    (crate::srgb_to_linear(tint[2] * brightness) * 255.0).clamp(0.0, 255.0) as u8,
+                    (crate::srgb_to_linear(tint[0] * light[0] * shade) * 255.0).clamp(0.0, 255.0)
+                        as u8,
+                    (crate::srgb_to_linear(tint[1] * light[1] * shade) * 255.0).clamp(0.0, 255.0)
+                        as u8,
+                    (crate::srgb_to_linear(tint[2] * light[2] * shade) * 255.0).clamp(0.0, 255.0)
+                        as u8,
                     255,
                 ];
 
@@ -314,17 +342,20 @@ fn emit_cross(
     padded: &PaddedSection,
 ) {
     let rect = ctx.atlas_rect(state)[2];
-    let light = smooth_light(
-        padded.block_light(x, y, z),
+    let light = vanilla_light(
         padded.sky_light(x, y, z),
-        ctx.sky_factor,
+        padded.block_light(x, y, z),
+        ctx.sun,
+        ctx.gamma,
     );
     // Cross-shaped plants are lit like an upward face in vanilla.
-    let light = light * FACE_BRIGHTNESS[1];
     let color = [
-        (crate::srgb_to_linear(tint[0] * light) * 255.0).clamp(0.0, 255.0) as u8,
-        (crate::srgb_to_linear(tint[1] * light) * 255.0).clamp(0.0, 255.0) as u8,
-        (crate::srgb_to_linear(tint[2] * light) * 255.0).clamp(0.0, 255.0) as u8,
+        (crate::srgb_to_linear(tint[0] * light[0] * FACE_BRIGHTNESS[1]) * 255.0).clamp(0.0, 255.0)
+            as u8,
+        (crate::srgb_to_linear(tint[1] * light[1] * FACE_BRIGHTNESS[1]) * 255.0).clamp(0.0, 255.0)
+            as u8,
+        (crate::srgb_to_linear(tint[2] * light[2] * FACE_BRIGHTNESS[1]) * 255.0).clamp(0.0, 255.0)
+            as u8,
         255,
     ];
 
@@ -386,8 +417,9 @@ fn corner_light(
     normal: [i32; 3],
     tangents: [[i32; 3]; 2],
     corner: &[f32; 3],
-    sky_factor: f32,
-) -> (f32, f32) {
+    sun: f32,
+    gamma: f32,
+) -> ([f32; 3], f32) {
     // Which side of the face this corner sits on, along each tangent.
     let sign1 = if corner_in_positive(tangents[0], corner) { 1 } else { -1 };
     let sign2 = if corner_in_positive(tangents[1], corner) { 1 } else { -1 };
@@ -442,7 +474,7 @@ fn corner_light(
     };
 
     (
-        smooth_light(avg_bl, avg_sl, sky_factor),
+        vanilla_light(avg_sl, avg_bl, sun, gamma),
         AO_BRIGHTNESS[ao_index],
     )
 }
