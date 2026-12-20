@@ -327,7 +327,11 @@ impl ApplicationHandler for App {
                 // `EntityLivingBase.setAngles`.
                 let f = state.sensitivity * 0.6 + 0.2;
                 let scale = f * f * f * 8.0;
-                state.game.player.turn(delta.0 as f32 * scale, delta.1 as f32 * scale);
+                // winit reports screen deltas (down positive); vanilla feeds
+                // LWJGL's y-up delta into `setAngles`, which subtracts it.
+                state.game
+                    .player
+                    .turn(delta.0 as f32 * scale, -delta.1 as f32 * scale);
             }
         }
     }
