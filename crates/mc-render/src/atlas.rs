@@ -46,6 +46,8 @@ pub struct Atlas {
     /// Grass/foliage side overlay per block id.
     pub overlays: Vec<Option<Rect>>,
     pub animated: Vec<AnimatedTexture>,
+    /// UV rectangle of the plain white cell.
+    pub white_rect: Rect,
 }
 
 impl Atlas {
@@ -104,8 +106,19 @@ pub fn build(assets: &Assets, extra: &[&str]) -> Atlas {
         }
     }
 
+    // A pure white cell lets untextured geometry (selection outlines, dark
+    // overlays) share the world pipeline and bind group.
+    let white = {
+        let mut pixels = vec![255u8; 16 * 16 * 4];
+        for chunk in pixels.chunks_mut(4) {
+            chunk[3] = 255;
+        }
+        Image { width: 16, height: 16, pixels }
+    };
+
     // Load every image once; missing textures become the checkerboard.
-    let mut images: Vec<(&'static str, Image)> = Vec::with_capacity(names.len());
+    let mut images: Vec<(&'static str, Image)> = Vec::with_capacity(names.len() + 1);
+    images.push(("__white", white));
     for name in &names {
         let image = assets.texture(name).unwrap_or_else(missing_texture);
         images.push((name, image));
@@ -168,6 +181,8 @@ pub fn build(assets: &Assets, extra: &[&str]) -> Atlas {
         }
     }
 
+    let white_rect = rects.get("__white").copied().unwrap_or_default();
+
     let mut face_rects = vec![[Rect::default(); 3]; 4096];
     let mut overlays = vec![None; 256];
     for id in 0u16..256 {
@@ -182,7 +197,7 @@ pub fn build(assets: &Assets, extra: &[&str]) -> Atlas {
         overlays[id as usize] = def.side_overlay.and_then(|o| rects.get(o).copied());
     }
 
-    Atlas { width, height, pixels, cell, face_rects, overlays, animated }
+    Atlas { width, height, pixels, cell, face_rects, overlays, animated, white_rect }
 }
 
 /// Copies one frame into the atlas, scaling with nearest-neighbour when a pack
@@ -230,4 +245,89 @@ pub fn missing_texture() -> Image {
         }
     }
     Image { width: size, height: size, pixels }
+}
+
+/// Atlas of entity textures (player skins and mobs), separate from the block
+/// atlas because entity models address their texture in pixels.
+pub struct EntityAtlas {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+    /// name -> (rectangle in the atlas, source texture width/height)
+    pub rects: HashMap<&'static str, (Rect, u32, u32)>,
+}
+
+/// Entity textures the models can use, mapped to their resource paths.
+pub const ENTITY_TEXTURES: &[(&str, &str)] = &[
+    ("steve", "minecraft/textures/entity/steve.png"),
+    ("alex", "minecraft/textures/entity/alex.png"),
+    ("zombie", "minecraft/textures/entity/zombie/zombie.png"),
+    ("skeleton", "minecraft/textures/entity/skeleton/skeleton.png"),
+    ("creeper", "minecraft/textures/entity/creeper/creeper.png"),
+    ("spider", "minecraft/textures/entity/spider/spider.png"),
+    ("pig", "minecraft/textures/entity/pig/pig.png"),
+    ("sheep", "minecraft/textures/entity/sheep/sheep.png"),
+    ("cow", "minecraft/textures/entity/cow/cow.png"),
+    ("chicken", "minecraft/textures/entity/chicken/chicken.png"),
+    ("wolf", "minecraft/textures/entity/wolf/wolf.png"),
+    ("villager", "minecraft/textures/entity/villager/villager.png"),
+];
+
+pub fn build_entity_atlas(assets: &Assets) -> EntityAtlas {
+    let mut loaded: Vec<(&'static str, Image)> = Vec::new();
+    for (name, path) in ENTITY_TEXTURES {
+        let image = assets
+            .read(path)
+            .and_then(|bytes| crate::assets::decode_png_public(&bytes).ok())
+            .unwrap_or_else(missing_texture);
+        // Normalise the name lifetime for the map key.
+        let name: &'static str = Box::leak(name.to_string().into_boxed_str());
+        loaded.push((name, image));
+    }
+
+    let cell = loaded.iter().map(|(_, img)| img.width.max(img.height)).max().unwrap_or(64).max(16);
+    let columns = (loaded.len() as f32).sqrt().ceil() as u32;
+    let columns = columns.max(1).next_power_of_two();
+    let rows = (loaded.len() as u32).div_ceil(columns).max(1);
+    let width = (columns * cell).next_power_of_two();
+    let height = (rows * cell).next_power_of_two();
+
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    let mut rects = HashMap::new();
+
+    for (index, (name, image)) in loaded.iter().enumerate() {
+        let col = index as u32 % columns;
+        let row = index as u32 / columns;
+        let x = col * cell;
+        let y = row * cell;
+
+        // Entity models address their texture by pixel, so fit the source into
+        // the cell while keeping its aspect ratio.
+        for dy in 0..cell {
+            let sy = dy * image.height / cell;
+            for dx in 0..cell {
+                let sx = dx * image.width / cell;
+                let si = ((sy * image.width + sx) * 4) as usize;
+                let di = (((y + dy) * width + (x + dx)) * 4) as usize;
+                if si + 3 < image.pixels.len() && di + 3 < pixels.len() {
+                    pixels[di..di + 4].copy_from_slice(&image.pixels[si..si + 4]);
+                }
+            }
+        }
+
+        let inset = 0.5 / width as f32;
+        let rect = Rect {
+            u0: x as f32 / width as f32 + inset,
+            v0: y as f32 / height as f32 + inset,
+            u1: (x + cell) as f32 / width as f32 - inset,
+            v1: (y + cell) as f32 / height as f32 - inset,
+            x,
+            y,
+            w: cell,
+            h: cell,
+        };
+        rects.insert(*name, (rect, cell, cell));
+    }
+
+    EntityAtlas { width, height, pixels, rects }
 }

@@ -137,6 +137,30 @@ def build_pos_look(x, y, z, yaw, pitch) -> bytes:
     return frame(bytes(payload))
 
 
+def build_spawn_player(entity_id: int, x: float, y: float, z: float, yaw: float) -> bytes:
+    payload = bytearray()
+    payload += write_varint(0x0C)
+    payload += write_varint(entity_id)
+    payload += bytes(16)  # uuid
+    payload += struct.pack(">iii", int(x * 32), int(y * 32), int(z * 32))
+    payload += bytes([int(yaw * 256 / 360) & 0xFF, 0])
+    payload += struct.pack(">h", 0)
+    payload += b"\x7f"  # empty metadata
+    return frame(bytes(payload))
+
+
+def build_spawn_mob(entity_id: int, mob_type: int, x: float, y: float, z: float, yaw: float) -> bytes:
+    payload = bytearray()
+    payload += write_varint(0x0F)
+    payload += write_varint(entity_id)
+    payload += bytes([mob_type])
+    payload += struct.pack(">iii", int(x * 32), int(y * 32), int(z * 32))
+    payload += bytes([0, int(yaw * 256 / 360) & 0xFF, 0])
+    payload += struct.pack(">hhh", 0, 0, 0)
+    payload += b"\x7f"
+    return frame(bytes(payload))
+
+
 def build_keepalive(ka_id: int) -> bytes:
     return frame(write_varint(0x00) + write_varint(ka_id))
 
@@ -176,6 +200,12 @@ def handle(conn: socket.socket, address, chunks: int, verbose: bool) -> None:
         for cz in range(-radius, radius + 1):
             conn.sendall(build_flat_chunk(cx, cz))
     print(f"[mock] sent {(radius * 2 + 1) ** 2} chunks")
+
+    # A couple of entities so the client's entity pipeline has something to draw.
+    conn.sendall(build_spawn_player(100, 12.5, 16.0, 8.5, 90.0))
+    conn.sendall(build_spawn_mob(101, 54, 5.5, 16.0, 12.5, 180.0))   # zombie
+    conn.sendall(build_spawn_mob(102, 92, 4.5, 16.0, 4.5, 45.0))     # cow
+    print("[mock] spawned 1 player and 2 mobs")
 
     stop = threading.Event()
 

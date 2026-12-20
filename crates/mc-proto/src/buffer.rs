@@ -197,12 +197,14 @@ impl Writer {
         self.buf.extend_from_slice(&v.to_be_bytes());
     }
 
+    // The Java protocol is big-endian for every fixed-width number, floats
+    // included. Little-endian here would corrupt every position packet.
     pub fn write_f32(&mut self, v: f32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.buf.extend_from_slice(&v.to_be_bytes());
     }
 
     pub fn write_f64(&mut self, v: f64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.buf.extend_from_slice(&v.to_be_bytes());
     }
 
     pub fn write_varint(&mut self, v: i32) {

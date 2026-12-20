@@ -23,20 +23,31 @@ pub struct PaddedSection {
 }
 
 impl PaddedSection {
+    /// Padded index for section-local coordinates, clamped to the 18³ window.
+    /// Callers may probe one block outside the section (corner lighting), and
+    /// clamping keeps that in bounds at the world edge.
+    #[inline]
+    fn index(x: i32, y: i32, z: i32) -> usize {
+        let x = (x + 1).clamp(0, 17) as usize;
+        let y = (y + 1).clamp(0, 17) as usize;
+        let z = (z + 1).clamp(0, 17) as usize;
+        (y * 18 + z) * 18 + x
+    }
+
     /// Block state at section-local coordinates, accepting -1..=16.
     #[inline]
     pub fn block(&self, x: i32, y: i32, z: i32) -> u16 {
-        self.blocks[(((y + 1) as usize) * 18 + ((z + 1) as usize)) * 18 + ((x + 1) as usize)]
+        self.blocks[Self::index(x, y, z)]
     }
 
     #[inline]
     pub fn block_light(&self, x: i32, y: i32, z: i32) -> u8 {
-        self.block_light[(((y + 1) as usize) * 18 + ((z + 1) as usize)) * 18 + ((x + 1) as usize)]
+        self.block_light[Self::index(x, y, z)]
     }
 
     #[inline]
     pub fn sky_light(&self, x: i32, y: i32, z: i32) -> u8 {
-        self.sky_light[(((y + 1) as usize) * 18 + ((z + 1) as usize)) * 18 + ((x + 1) as usize)]
+        self.sky_light[Self::index(x, y, z)]
     }
 
     #[inline]

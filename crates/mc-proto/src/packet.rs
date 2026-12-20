@@ -8,12 +8,18 @@ use crate::buffer::{Reader, Writer};
 use crate::{ProtoError, Result};
 
 /// Item stack as sent in 1.8 (`id == -1` means empty).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Slot {
     pub item_id: i16,
     pub count: i8,
     pub damage: i16,
     pub nbt: Vec<u8>,
+}
+
+impl Default for Slot {
+    fn default() -> Self {
+        Self { item_id: -1, count: 0, damage: 0, nbt: Vec::new() }
+    }
 }
 
 impl Slot {
@@ -187,6 +193,28 @@ pub enum Clientbound {
         yaw: u8,
         pitch: u8,
     },
+    SpawnObject {
+        entity_id: i32,
+        object_type: i8,
+        x: i32,
+        y: i32,
+        z: i32,
+        yaw: u8,
+        pitch: u8,
+    },
+    SpawnMob {
+        entity_id: i32,
+        mob_type: u8,
+        x: i32,
+        y: i32,
+        z: i32,
+        yaw: u8,
+        pitch: u8,
+        head_pitch: u8,
+        vx: i16,
+        vy: i16,
+        vz: i16,
+    },
     EntityVelocity {
         entity_id: i32,
         vx: i16,
@@ -339,6 +367,28 @@ impl Clientbound {
                 yaw: r.read_u8()?,
                 pitch: r.read_u8()?,
             },
+            0x0E => Clientbound::SpawnObject {
+                entity_id: r.read_varint()?,
+                object_type: r.read_i8()?,
+                x: r.read_i32()?,
+                y: r.read_i32()?,
+                z: r.read_i32()?,
+                pitch: r.read_u8()?,
+                yaw: r.read_u8()?,
+            },
+            0x0F => Clientbound::SpawnMob {
+                entity_id: r.read_varint()?,
+                mob_type: r.read_u8()?,
+                x: r.read_i32()?,
+                y: r.read_i32()?,
+                z: r.read_i32()?,
+                pitch: r.read_u8()?,
+                yaw: r.read_u8()?,
+                head_pitch: r.read_u8()?,
+                vx: r.read_i16()?,
+                vy: r.read_i16()?,
+                vz: r.read_i16()?,
+            },
             0x12 => Clientbound::EntityVelocity {
                 entity_id: r.read_varint()?,
                 vx: r.read_i16()?,
@@ -353,18 +403,23 @@ impl Clientbound {
                 }
                 Clientbound::DestroyEntities(ids)
             }
-            0x14 => Clientbound::EntityRelativeMove {
+            0x14 => {
+                // S14PacketEntity: entity id only (base class, no movement).
+                let entity_id = r.read_varint()?;
+                Clientbound::EntityRelativeMove { entity_id, dx: 0, dy: 0, dz: 0 }
+            }
+            0x15 => Clientbound::EntityRelativeMove {
                 entity_id: r.read_varint()?,
                 dx: r.read_i8()?,
                 dy: r.read_i8()?,
                 dz: r.read_i8()?,
             },
-            0x15 => Clientbound::EntityLook {
+            0x16 => Clientbound::EntityLook {
                 entity_id: r.read_varint()?,
                 yaw: r.read_i8()?,
                 pitch: r.read_i8()?,
             },
-            0x16 => Clientbound::EntityLookAndRelativeMove {
+            0x17 => Clientbound::EntityLookAndRelativeMove {
                 entity_id: r.read_varint()?,
                 dx: r.read_i8()?,
                 dy: r.read_i8()?,
@@ -372,7 +427,7 @@ impl Clientbound {
                 yaw: r.read_i8()?,
                 pitch: r.read_i8()?,
             },
-            0x17 => Clientbound::EntityTeleport {
+            0x18 => Clientbound::EntityTeleport {
                 entity_id: r.read_varint()?,
                 x: r.read_i32()?,
                 y: r.read_i32()?,
@@ -433,20 +488,24 @@ impl Clientbound {
                 let count = r.read_varint()?;
                 let mut metas = Vec::with_capacity(count.max(0) as usize);
                 for _ in 0..count {
+                    // 1.8 bulk chunks carry only the bitmask here; the payload
+                    // size is derived from it, unlike the single-chunk packet.
                     let x = r.read_i32()?;
                     let z = r.read_i32()?;
                     let mask = r.read_u16()?;
-                    let _size = r.read_i16()?;
                     metas.push((x, z, mask));
                 }
                 let mut chunks = Vec::with_capacity(metas.len());
                 for (x, z, mask) in metas {
                     let sections = mask.count_ones() as usize;
-                    // 4096 block states + 2048 block light + 2048 sky light.
+                    // Per section: 4096 block states (2 bytes each) + 2048 block
+                    // light + 2048 sky light, then a 256-byte biome array
+                    // because bulk chunks are always ground-up.
                     let mut len = sections * (4096 * 2 + 2048);
                     if sky_light {
                         len += sections * 2048;
                     }
+                    len += 256;
                     let data = r.take(len)?.to_vec();
                     chunks.push(BulkChunk { x, z, primary_bit_mask: mask, data });
                 }
@@ -700,4 +759,111 @@ fn write_slot(w: &mut Writer, slot: &Slot) {
 /// Appends a raw NBT end tag (used for empty stacks when crafting).
 pub fn write_empty_nbt(w: &mut Writer) {
     w.write_u8(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::buffer::Writer;
+
+    fn frame_body(packet: &Serverbound) -> Vec<u8> {
+        let mut buf = Vec::new();
+        packet.encode(&mut buf);
+        buf
+    }
+
+    #[test]
+    fn handshake_encodes_protocol_47() {
+        let body = frame_body(&Serverbound::Handshake {
+            protocol: crate::PROTOCOL_VERSION,
+            host: "localhost".into(),
+            port: 25565,
+            next_state: 2,
+        });
+        assert_eq!(body[0], 0x00);
+        let mut pos = 1;
+        assert_eq!(crate::varint::read_varint(&body, &mut pos).unwrap(), 47);
+    }
+
+    #[test]
+    fn position_packet_layout() {
+        let body = frame_body(&Serverbound::PlayerPositionLook {
+            x: 1.5,
+            y: 64.0,
+            z: -3.25,
+            yaw: 90.0,
+            pitch: 12.5,
+            on_ground: true,
+        });
+        assert_eq!(body[0], 0x06);
+        // id + 3 doubles + 2 floats + bool
+        assert_eq!(body.len(), 1 + 24 + 8 + 1);
+        let mut r = Reader::new(&body[1..]);
+        assert_eq!(r.read_f64().unwrap(), 1.5);
+        assert_eq!(r.read_f64().unwrap(), 64.0);
+        assert_eq!(r.read_f64().unwrap(), -3.25);
+        assert!(r.read_bool().unwrap());
+    }
+
+    /// The bulk chunk packet carries a 256-byte biome array per chunk; missing
+    /// it desynchronises every following chunk (this was a real bug).
+    #[test]
+    fn bulk_chunk_includes_biome_array() {
+        let sections = 2usize;
+        let mask: u16 = 0b11;
+        let payload_len = sections * (4096 * 2 + 2048 + 2048) + 256;
+
+        let mut w = Writer::new();
+        w.write_varint(0x26);
+        w.write_bool(true); // sky light present
+        w.write_varint(1); // one chunk
+        w.write_i32(7);
+        w.write_i32(-2);
+        w.write_i16(mask as i16);
+        let mut data = vec![0u8; payload_len];
+        // Grass on the top layer of section 0 and a biome id at the tail.
+        data[15 * 256 * 2] = (2u16 << 4) as u8;
+        data[payload_len - 256] = 4;
+        w.write_bytes(&data);
+
+        let mut r = Reader::new(&w.buf[1..]);
+        let parsed = Clientbound::parse_play(0x26, &mut r).expect("bulk chunk parses");
+        match parsed {
+            Clientbound::MapChunkBulk { sky_light, chunks } => {
+                assert!(sky_light);
+                assert_eq!(chunks.len(), 1);
+                let chunk = &chunks[0];
+                assert_eq!((chunk.x, chunk.z), (7, -2));
+                assert_eq!(chunk.primary_bit_mask, mask);
+                assert_eq!(chunk.data.len(), payload_len);
+                assert_eq!(chunk.data[payload_len - 256], 4, "biome array is present");
+            }
+            other => panic!("unexpected packet: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn entity_movement_ids_match_18() {
+        // 0x17 is look+relative-move, 0x18 is teleport.
+        let mut w = Writer::new();
+        w.write_varint(5);
+        w.write_i8(1);
+        w.write_i8(2);
+        w.write_i8(3);
+        w.write_i8(10);
+        w.write_i8(20);
+        let mut r = Reader::new(&w.buf);
+        match Clientbound::parse_play(0x17, &mut r).unwrap() {
+            Clientbound::EntityLookAndRelativeMove { entity_id, dx, dy, dz, yaw, pitch } => {
+                assert_eq!((entity_id, dx, dy, dz, yaw, pitch), (5, 1, 2, 3, 10, 20));
+            }
+            other => panic!("unexpected packet: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn slot_default_is_empty() {
+        assert!(Slot::default().is_empty());
+        assert_eq!(Slot::default().item_id, -1);
+    }
 }

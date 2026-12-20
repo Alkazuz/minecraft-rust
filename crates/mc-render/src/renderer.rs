@@ -59,6 +59,22 @@ pub struct Renderer {
     chunk_bind_group: wgpu::BindGroup,
     hud_bind_group: wgpu::BindGroup,
     first_frame: bool,
+    /// Entity texture atlas and its bind group (same pipeline, other texture).
+    #[allow(dead_code)]
+    entity_texture: wgpu::Texture,
+    entity_bind_group: wgpu::BindGroup,
+    entity_vertices: Vec<Vertex>,
+    entity_buffer: wgpu::Buffer,
+    /// Vertex capacity of `entity_buffer`.
+    #[allow(dead_code)]
+    entity_capacity: u64,
+    /// Selection-outline geometry, drawn with the block atlas' white cell.
+    outline_vertices: Vec<Vertex>,
+    /// HUD quads that sample the block atlas (hotbar item icons).
+    hud_block_vertices: Vec<HudVertex>,
+    hud_block_indices: Vec<u32>,
+    hud_block_vertex_buffer: wgpu::Buffer,
+    hud_block_index_buffer: wgpu::Buffer,
     /// Kept alive for the lifetime of `hud_bind_group`.
     #[allow(dead_code)]
     hud_texture: wgpu::Texture,
@@ -92,6 +108,7 @@ impl Renderer {
         width: u32,
         height: u32,
         atlas: &Atlas,
+        entity_atlas: &crate::atlas::EntityAtlas,
         hud_image: Option<crate::assets::Image>,
     ) -> Self {
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -206,6 +223,43 @@ impl Renderer {
         );
         let hud_view = hud_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
+        // --- entity texture -------------------------------------------------
+        let entity_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("entity-atlas"),
+            size: wgpu::Extent3d {
+                width: entity_atlas.width,
+                height: entity_atlas.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &entity_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &entity_atlas.pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(entity_atlas.width * 4),
+                rows_per_image: Some(entity_atlas.height),
+            },
+            wgpu::Extent3d {
+                width: entity_atlas.width,
+                height: entity_atlas.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let entity_view = entity_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
         // --- bind groups ---------------------------------------------------
         let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("camera-uniform"),
@@ -280,6 +334,7 @@ impl Renderer {
 
         let chunk_bind_group = make_bind_group(&atlas_view, "chunk-bg");
         let hud_bind_group = make_bind_group(&hud_view, "hud-bg");
+        let entity_bind_group = make_bind_group(&entity_view, "entity-bg");
 
         // --- pipelines -----------------------------------------------------
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -416,8 +471,26 @@ impl Renderer {
         });
 
         let depth_view = create_depth(&device, &config);
+        let entity_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("entity-vertices"),
+            size: 65536 * std::mem::size_of::<Vertex>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         let hud_capacity = (MAX_HUD_QUADS * 4) as u64;
+        let hud_block_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hud-block-vertices"),
+            size: hud_capacity * std::mem::size_of::<HudVertex>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let hud_block_index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hud-block-indices"),
+            size: hud_capacity * 4,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let hud_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("hud-vertices"),
             size: hud_capacity * std::mem::size_of::<HudVertex>() as u64,
@@ -453,6 +526,16 @@ impl Renderer {
             hud_index_buffer,
             hud_capacity,
             first_frame: true,
+            entity_texture,
+            entity_bind_group,
+            entity_vertices: Vec::new(),
+            entity_buffer,
+            entity_capacity: 65536,
+            outline_vertices: Vec::new(),
+            hud_block_vertices: Vec::new(),
+            hud_block_indices: Vec::new(),
+            hud_block_vertex_buffer,
+            hud_block_index_buffer,
             animated: atlas.animated.clone(),
             atlas_cell: atlas.cell,
             gpu_bytes: 0,
@@ -564,10 +647,45 @@ impl Renderer {
         }
     }
 
-    /// Clears the HUD batch; call before pushing quads.
+    /// Entity geometry for this frame (rebuilt by the client every frame).
+    pub fn set_entity_vertices(&mut self, vertices: Vec<Vertex>) {
+        self.entity_vertices = vertices;
+    }
+
+    /// Selection outline for the targeted block.
+    pub fn set_outline_vertices(&mut self, vertices: Vec<Vertex>) {
+        self.outline_vertices = vertices;
+    }
+
+    /// Clears the HUD batches; call before pushing quads.
     pub fn begin_hud(&mut self) {
         self.hud_vertices.clear();
         self.hud_indices.clear();
+        self.hud_block_vertices.clear();
+        self.hud_block_indices.clear();
+    }
+
+    /// Pushes a HUD quad that samples the block atlas (hotbar icons).
+    pub fn push_hud_block_quad(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        uv: [f32; 4],
+        color: [u8; 4],
+    ) {
+        if (self.hud_block_vertices.len() / 4) >= MAX_HUD_QUADS {
+            return;
+        }
+        let base = self.hud_block_vertices.len() as u32;
+        let corners = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+        let uvs = [[uv[0], uv[1]], [uv[2], uv[1]], [uv[2], uv[3]], [uv[0], uv[3]]];
+        for i in 0..4 {
+            self.hud_block_vertices.push(HudVertex { pos: corners[i], uv: uvs[i], color });
+        }
+        self.hud_block_indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 
     /// Pushes a textured quad in HUD pixel space (origin top-left).
@@ -609,6 +727,18 @@ impl Renderer {
         };
         self.queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
 
+        if !self.hud_block_vertices.is_empty() {
+            self.queue.write_buffer(
+                &self.hud_block_vertex_buffer,
+                0,
+                bytemuck::cast_slice(&self.hud_block_vertices),
+            );
+            self.queue.write_buffer(
+                &self.hud_block_index_buffer,
+                0,
+                bytemuck::cast_slice(&self.hud_block_indices),
+            );
+        }
         if !self.hud_vertices.is_empty() {
             self.queue.write_buffer(
                 &self.hud_vertex_buffer,
@@ -682,6 +812,29 @@ impl Renderer {
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.index_count, 0, 0..1);
             }
+
+            // Selection outline uses the block atlas' white cell.
+            if !self.outline_vertices.is_empty() {
+                self.queue.write_buffer(
+                    &self.entity_buffer,
+                    0,
+                    bytemuck::cast_slice(&self.outline_vertices),
+                );
+                pass.set_vertex_buffer(0, self.entity_buffer.slice(..));
+                pass.draw(0..self.outline_vertices.len() as u32, 0..1);
+            }
+
+            // Entities share the world pipeline but use the skin atlas.
+            if !self.entity_vertices.is_empty() {
+                self.queue.write_buffer(
+                    &self.entity_buffer,
+                    0,
+                    bytemuck::cast_slice(&self.entity_vertices),
+                );
+                pass.set_bind_group(0, &self.entity_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.entity_buffer.slice(..));
+                pass.draw(0..self.entity_vertices.len() as u32, 0..1);
+            }
         }
 
         {
@@ -708,6 +861,14 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+
+            if !self.hud_block_indices.is_empty() {
+                pass.set_pipeline(&self.hud_pipeline);
+                pass.set_bind_group(0, &self.chunk_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.hud_block_vertex_buffer.slice(..));
+                pass.set_index_buffer(self.hud_block_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..self.hud_block_indices.len() as u32, 0, 0..1);
+            }
 
             if !self.hud_indices.is_empty() {
                 pass.set_pipeline(&self.hud_pipeline);

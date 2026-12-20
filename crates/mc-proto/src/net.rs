@@ -337,7 +337,11 @@ fn run(
                     return Ok(());
                 }
             }
-            Err(e) => log::warn!("failed to decode packet: {e}"),
+            Err(e) => {
+                let mut p = 0;
+                let id = crate::varint::read_varint(&frame, &mut p).unwrap_or(-1);
+                log::warn!("failed to decode packet 0x{id:02x} ({} bytes): {e}", frame.len());
+            }
         }
     }
 }

@@ -1,15 +1,20 @@
-//! Session state: network events in, world updates and HUD data out.
+//! Session state: network events in, world/entity updates out.
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 
 use mc_proto::net::{NetEvent, NetworkHandle};
-use mc_proto::packet::{BulkChunk, Clientbound, Serverbound};
+use mc_proto::packet::{BulkChunk, Clientbound, Serverbound, Slot};
 use mc_proto::PROTOCOL_VERSION;
-use mc_render::Atlas;
+use mc_render::atlas::Rect;
+use mc_render::{Atlas, Vertex};
 use mc_world::chunk::ChunkColumn;
-use mc_world::world::World;
+use mc_world::math::Aabb;
+use mc_world::world::{RayHit, World};
 
+use crate::entities::{self, EntityKind, EntityStore, RemoteEntity, Skin};
+use crate::interaction::{Interaction, TickInput, REACH};
 use crate::mesh_sched::MeshScheduler;
 use crate::player::Player;
 
@@ -38,12 +43,38 @@ pub struct Game {
     pub meshes: MeshScheduler,
     atlas: Arc<Atlas>,
 
+    /// Other players and mobs.
+    pub entities: EntityStore,
+    skins: HashMap<&'static str, Skin>,
+
+    /// Block the crosshair is on, refreshed every tick.
+    pub target: Option<RayHit>,
+    pub interaction: Interaction,
+
+    /// Player inventory slots as the server reports them (window 0, 45 slots).
+    pub inventory: Vec<Slot>,
+    pub held_slot: i8,
+
+    /// Sound events produced this tick, drained by the audio engine.
+    pub sounds: Vec<(String, f32)>,
+    /// Distance walked since the last footstep sound.
+    step_distance: f64,
+
+    /// Held mouse buttons, feed by the window layer.
+    pub attack: bool,
+    pub use_item: bool,
+
     /// Chunks whose mesh must be rebuilt after a block change.
     dirty_sections: Vec<(i32, i32, u8)>,
 }
 
 impl Game {
-    pub fn new(atlas: Arc<Atlas>, view_distance: i32, mesh_threads: usize) -> Self {
+    pub fn new(
+        atlas: Arc<Atlas>,
+        entity_rects: &HashMap<&'static str, (Rect, u32, u32)>,
+        view_distance: i32,
+        mesh_threads: usize,
+    ) -> Self {
         Self {
             world: World::new(0),
             player: Player::new(),
@@ -60,6 +91,16 @@ impl Game {
             disconnect_reason: None,
             meshes: MeshScheduler::new(mesh_threads),
             atlas,
+            entities: EntityStore::default(),
+            skins: entities::skins_from_atlas(entity_rects),
+            target: None,
+            interaction: Interaction::default(),
+            inventory: vec![Slot::default(); 45],
+            held_slot: 0,
+            sounds: Vec::new(),
+            step_distance: 0.0,
+            attack: false,
+            use_item: false,
             dirty_sections: Vec::new(),
         }
     }
@@ -73,6 +114,7 @@ impl Game {
         net: NetworkHandle,
     ) {
         self.world.clear();
+        self.entities.clear();
         self.player = Player::new();
         self.username = username;
         self.server_address = format!("{host}:{port}");
@@ -87,19 +129,65 @@ impl Game {
         self.state != ConnectionState::Disconnected
     }
 
-    /// Drains network events into the world. Returns true when the player
-    /// should be teleported (the camera follows automatically).
+    pub fn held_item(&self) -> Slot {
+        let index = 36 + self.held_slot.clamp(0, 8) as usize;
+        self.inventory.get(index).cloned().unwrap_or_default()
+    }
+
+    /// UV rectangle of a block item icon, for the hotbar.
+    pub fn block_icon_uv(&self, item_id: i16) -> Option<[f32; 4]> {
+        if !(1..=197).contains(&item_id) {
+            return None;
+        }
+        let rect = self.atlas.face_rects[((item_id as u16) << 4) as usize][2];
+        Some([rect.u0, rect.v0, rect.u1, rect.v1])
+    }
+
+    pub fn select_slot(&mut self, slot: i8) {
+        let slot = slot.clamp(0, 8);
+        if slot != self.held_slot {
+            self.held_slot = slot;
+            if let Some(net) = &self.net {
+                net.send(Serverbound::HeldItemChange(slot as i16));
+            }
+        }
+    }
+
+    pub fn send_chat(&mut self, message: &str) {
+        if message.is_empty() {
+            return;
+        }
+        if let Some(net) = &self.net {
+            net.send(Serverbound::ChatMessage(message.to_string()));
+        }
+        self.chat.push(format!("<{}> {}", self.username, message));
+    }
+
+    /// Eye position and look direction of the local player.
+    pub fn eye_and_look(&self) -> ([f64; 3], [f64; 3]) {
+        let p = &self.player.motion;
+        let eye = [p.pos[0], p.pos[1] + self.player.eye_height(), p.pos[2]];
+        let yaw = (p.yaw as f64).to_radians();
+        let pitch = (p.pitch as f64).to_radians();
+        let look = [
+            -yaw.sin() * pitch.cos(),
+            -pitch.sin(),
+            yaw.cos() * pitch.cos(),
+        ];
+        (eye, look)
+    }
+
+    /// Drains network events into the world.
     pub fn poll_network(&mut self) {
         let Some(events) = self.events.take() else { return };
         let mut pending = Vec::new();
         while let Ok(event) = events.try_recv() {
             pending.push(event);
         }
-        let keep = !pending.is_empty() || self.state == ConnectionState::Connecting;
         for event in pending {
             self.handle_event(event);
         }
-        if self.state != ConnectionState::Disconnected || keep {
+        if self.state != ConnectionState::Disconnected {
             self.events = Some(events);
         }
     }
@@ -109,7 +197,6 @@ impl Game {
             NetEvent::LoggedIn { username, .. } => {
                 self.username = username;
                 self.state = ConnectionState::Playing;
-                // Announce ourselves like the vanilla client.
                 if let Some(net) = &self.net {
                     net.send(Serverbound::ClientSettings {
                         locale: "en_US".into(),
@@ -191,15 +278,119 @@ impl Game {
                 self.player.saturation = saturation;
             }
             Clientbound::ChangeGameState { reason, value } => {
-                // 7 = rise/fall of the moon (ambient darkness).
                 if reason == 7 {
                     self.world.ambient_darkness = value.clamp(0.0, 1.0);
                 }
             }
             Clientbound::Respawn { dimension, gamemode, .. } => {
                 self.world = World::new(dimension as i8);
+                self.entities.clear();
                 self.player.game_mode = gamemode;
                 self.player.motion.allow_flying = gamemode == 1 || gamemode == 3;
+            }
+            Clientbound::SpawnPlayer { entity_id, x, y, z, yaw, pitch } => {
+                let mut entity = RemoteEntity::new(
+                    entity_id,
+                    EntityKind::Player { uuid: uuid::Uuid::nil(), name: String::new() },
+                    [x as f64 / 32.0, y as f64 / 32.0, z as f64 / 32.0],
+                );
+                entity.yaw = yaw as f32 * 360.0 / 256.0;
+                entity.target_yaw = entity.yaw;
+                entity.pitch = pitch as f32 * 360.0 / 256.0;
+                entity.target_pitch = entity.pitch;
+                self.entities.insert(entity);
+            }
+            Clientbound::SpawnMob { entity_id, mob_type, x, y, z, yaw, pitch, head_pitch, vx, vy, vz } => {
+                let mut entity = RemoteEntity::new(
+                    entity_id,
+                    EntityKind::Mob { mob_type, name: String::new() },
+                    [x as f64 / 32.0, y as f64 / 32.0, z as f64 / 32.0],
+                );
+                entity.yaw = yaw as f32 * 360.0 / 256.0;
+                entity.target_yaw = entity.yaw;
+                entity.pitch = pitch as f32 * 360.0 / 256.0;
+                entity.head_yaw = head_pitch as f32 * 360.0 / 256.0;
+                entity.velocity = [vx as f64 / 8000.0, vy as f64 / 8000.0, vz as f64 / 8000.0];
+                self.entities.insert(entity);
+            }
+            Clientbound::SpawnObject { entity_id, object_type, x, y, z, .. } => {
+                let entity = RemoteEntity::new(
+                    entity_id,
+                    EntityKind::Object { object_type },
+                    [x as f64 / 32.0, y as f64 / 32.0, z as f64 / 32.0],
+                );
+                self.entities.insert(entity);
+            }
+            Clientbound::EntityRelativeMove { entity_id, dx, dy, dz } => {
+                if let Some(entity) = self.entities.get_mut(entity_id) {
+                    let target = [
+                        entity.target[0] + dx as f64 / 32.0,
+                        entity.target[1] + dy as f64 / 32.0,
+                        entity.target[2] + dz as f64 / 32.0,
+                    ];
+                    entity.set_target(target, 3);
+                    entity.seen_this_tick = true;
+                }
+            }
+            Clientbound::EntityLook { entity_id, yaw, pitch } => {
+                if let Some(entity) = self.entities.get_mut(entity_id) {
+                    entity.target_yaw = yaw as f32 * 360.0 / 256.0;
+                    entity.target_pitch = pitch as f32 * 360.0 / 256.0;
+                    entity.seen_this_tick = true;
+                }
+            }
+            Clientbound::EntityLookAndRelativeMove { entity_id, dx, dy, dz, yaw, pitch } => {
+                if let Some(entity) = self.entities.get_mut(entity_id) {
+                    let target = [
+                        entity.target[0] + dx as f64 / 32.0,
+                        entity.target[1] + dy as f64 / 32.0,
+                        entity.target[2] + dz as f64 / 32.0,
+                    ];
+                    entity.set_target(target, 3);
+                    entity.target_yaw = yaw as f32 * 360.0 / 256.0;
+                    entity.target_pitch = pitch as f32 * 360.0 / 256.0;
+                    entity.seen_this_tick = true;
+                }
+            }
+            Clientbound::EntityTeleport { entity_id, x, y, z, yaw, pitch } => {
+                if let Some(entity) = self.entities.get_mut(entity_id) {
+                    entity.set_target(
+                        [x as f64 / 32.0, y as f64 / 32.0, z as f64 / 32.0],
+                        3,
+                    );
+                    entity.target_yaw = yaw as f32 * 360.0 / 256.0;
+                    entity.target_pitch = pitch as f32 * 360.0 / 256.0;
+                    entity.seen_this_tick = true;
+                }
+            }
+            Clientbound::EntityVelocity { entity_id, vx, vy, vz } => {
+                if let Some(entity) = self.entities.get_mut(entity_id) {
+                    entity.velocity = [vx as f64 / 8000.0, vy as f64 / 8000.0, vz as f64 / 8000.0];
+                }
+            }
+            Clientbound::DestroyEntities(ids) => {
+                for id in ids {
+                    self.entities.remove(id);
+                }
+            }
+            Clientbound::WindowItems { window_id, items } => {
+                if window_id == 0 {
+                    for (index, item) in items.into_iter().enumerate() {
+                        if let Some(slot) = self.inventory.get_mut(index) {
+                            *slot = item;
+                        }
+                    }
+                }
+            }
+            Clientbound::SetSlot { window_id, slot, item } => {
+                if window_id == 0 {
+                    if let Some(entry) = self.inventory.get_mut(slot.max(0) as usize) {
+                        *entry = item;
+                    }
+                }
+            }
+            Clientbound::HeldItemChange(slot) => {
+                self.held_slot = slot.clamp(0, 8);
             }
             Clientbound::Disconnect(reason) => {
                 self.state = ConnectionState::Disconnected;
@@ -212,7 +403,6 @@ impl Game {
     fn insert_column(&mut self, column: ChunkColumn) {
         let (cx, cz) = (column.x, column.z);
         self.world.insert_chunk(column);
-        // Neighbouring columns need their border faces rebuilt.
         for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
             for sy in 0..16 {
                 self.dirty_sections.push((cx + dx, cz + dz, sy));
@@ -226,9 +416,7 @@ impl Game {
         }
     }
 
-    /// Applies sky light / daylight factor from the world time.
     fn update_sky(&mut self) {
-        // Vanilla daylight cycle: 24000 ticks per day, noon at 6000.
         let time = self.world_time.rem_euclid(24000);
         let mut light = if time < 12000 {
             1.0
@@ -245,19 +433,100 @@ impl Game {
         self.tick_count += 1;
         self.update_sky();
 
-        if self.state == ConnectionState::Playing {
-            let mut packets = Vec::with_capacity(4);
-            self.player.tick(&self.world, &mut packets);
-            if let Some(net) = &self.net {
-                for packet in packets {
-                    net.send(packet);
-                }
+        if self.state != ConnectionState::Playing {
+            return;
+        }
+
+        let mut packets: Vec<Serverbound> = Vec::with_capacity(6);
+
+        // Targeting happens before movement, like the vanilla client.
+        let (eye, look) = self.eye_and_look();
+        self.target = self.world.raycast(eye, look, REACH);
+
+        self.player.tick(&self.world, &mut packets);
+
+        let held = self.held_item();
+        let input = TickInput {
+            world: &self.world,
+            target: self.target,
+            eye,
+            look,
+            attack: self.attack,
+            use_item: self.use_item,
+            held,
+            on_ground: self.player.motion.on_ground,
+        };
+        let (interaction_packets, cleared) = self.interaction.tick(&input);
+        packets.extend(interaction_packets);
+
+        if let Some((x, y, z)) = cleared {
+            let id = self.world.get_id(x, y, z);
+            self.push_dig_sound(id);
+            self.world.set_state(x, y, z, 0);
+            self.mark_dirty(x >> 4, z >> 4, y >> 4);
+        }
+
+        // Placement sounds are client-side too.
+        if self.interaction.place_delay == 3 {
+            let held = self.held_item();
+            if !held.is_empty() {
+                self.push_step_sound(held.item_id as u16);
+            }
+        }
+
+        self.update_footsteps();
+
+        self.entities.tick();
+
+        if let Some(net) = &self.net {
+            for packet in packets {
+                net.send(packet);
             }
         }
     }
 
-    /// Sky colour for the current time of day, used for the clear colour and
-    /// the fog.
+    fn push_dig_sound(&mut self, id: u16) {
+        let group = mc_world::block::sound_group(id);
+        let variant = (self.tick_count % 4) + 1;
+        self.sounds.push((
+            format!("minecraft/sounds/dig/{group}{variant}.ogg"),
+            0.5,
+        ));
+    }
+
+    fn push_step_sound(&mut self, id: u16) {
+        let group = mc_world::block::sound_group(id);
+        let variant = (self.tick_count % 4) + 1;
+        self.sounds.push((
+            format!("minecraft/sounds/step/{group}{variant}.ogg"),
+            0.35,
+        ));
+    }
+
+    /// Plays a footstep every ~1.6 blocks travelled on the ground.
+    fn update_footsteps(&mut self) {
+        let moved = {
+            let p = &self.player.motion;
+            let dx = p.pos[0] - self.player.prev_pos[0];
+            let dz = p.pos[2] - self.player.prev_pos[2];
+            (dx * dx + dz * dz).sqrt()
+        };
+        if self.player.motion.on_ground && moved > 0.0 {
+            self.step_distance += moved;
+            if self.step_distance > 1.6 {
+                self.step_distance = 0.0;
+                let p = self.player.motion.pos;
+                let below = [
+                    p[0].floor() as i32,
+                    (p[1] - 0.2).floor() as i32,
+                    p[2].floor() as i32,
+                ];
+                let id = self.world.get_id(below[0], below[1], below[2]);
+                self.push_step_sound(id);
+            }
+        }
+    }
+
     pub fn sky_color(&self) -> [f32; 3] {
         let light = self.sky_light;
         let base = [0.47, 0.65, 1.0];
@@ -269,12 +538,10 @@ impl Game {
         ]
     }
 
-    /// Schedules chunk meshing around the player and uploads finished meshes.
     pub fn update_meshes(&mut self, renderer: &mut mc_render::Renderer) {
         let center = (self.player.motion.pos[0], self.player.motion.pos[2]);
         self.meshes.evict(renderer, center, self.view_distance);
 
-        // Force stale sections (block edits, new chunks) back into the queue.
         let dirty = std::mem::take(&mut self.dirty_sections);
         for key in dirty {
             self.meshes.invalidate(key);
@@ -290,14 +557,72 @@ impl Game {
         self.meshes.drain(renderer);
     }
 
-    pub fn atlas_cell(&self) -> u32 {
-        self.atlas.cell
+    /// Builds this frame's entity geometry.
+    pub fn build_entity_geometry(&self, camera: [f64; 3], partial_ticks: f32) -> Vec<Vertex> {
+        let mut vertices = Vec::with_capacity(self.entities.len() * 512);
+        let far = (self.view_distance as f64 * 16.0 + 32.0).powi(2);
+        entities::emit_entity(&mut vertices, &self.entities, &self.skins, camera, partial_ticks, far);
+        vertices
+    }
+
+    /// Selection outline around the targeted block.
+    pub fn build_outline(&self) -> Vec<Vertex> {
+        let Some(hit) = self.target else { return Vec::new() };
+        let rect = self.atlas.white_rect;
+        let uv = [[rect.u0, rect.v0], [rect.u1, rect.v0], [rect.u1, rect.v1], [rect.u0, rect.v1]];
+        let color = [0, 0, 0, 110];
+        let e = 0.0035;
+
+        let Aabb { min_x, min_y, min_z, max_x, max_y, max_z } = Aabb::new(
+            hit.x as f64 - e,
+            hit.y as f64 - e,
+            hit.z as f64 - e,
+            hit.x as f64 + 1.0 + e,
+            hit.y as f64 + 1.0 + e,
+            hit.z as f64 + 1.0 + e,
+        );
+
+        let corners = [
+            [min_x, min_y, min_z],
+            [max_x, min_y, min_z],
+            [max_x, min_y, max_z],
+            [min_x, min_y, max_z],
+            [min_x, max_y, min_z],
+            [max_x, max_y, min_z],
+            [max_x, max_y, max_z],
+            [min_x, max_y, max_z],
+        ];
+        // Six faces, two triangles each.
+        let faces = [
+            [0, 1, 2, 3], // bottom
+            [4, 5, 6, 7], // top
+            [0, 1, 5, 4], // -Z
+            [3, 2, 6, 7], // +Z
+            [0, 3, 7, 4], // -X
+            [1, 2, 6, 5], // +X
+        ];
+
+        let mut out = Vec::with_capacity(72);
+        for face in faces {
+            for index in [0usize, 1, 2, 0, 2, 3] {
+                let c = corners[face[index]];
+                out.push(Vertex {
+                    pos: [c[0] as f32, c[1] as f32, c[2] as f32],
+                    uv: uv[index],
+                    color,
+                });
+            }
+        }
+        out
+    }
+
+    pub fn protocol_version(&self) -> i32 {
+        PROTOCOL_VERSION
     }
 }
 
 /// Strips `§x` colour codes and the JSON chat envelope to plain text.
 fn strip_chat_formatting(input: &str) -> String {
-    // Modern servers send JSON chat; pull out the "text"/"extra" strings.
     if input.starts_with('{') {
         let mut out = String::new();
         collect_json_text(input, &mut out);
@@ -316,39 +641,25 @@ fn strip_chat_formatting(input: &str) -> String {
 }
 
 fn collect_json_text(input: &str, out: &mut String) {
-    let mut depth = 0usize;
     let bytes = input.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        match bytes[i] {
-            b'{' | b'[' => depth += 1,
-            b'}' | b']' => depth = depth.saturating_sub(1),
-            b'"' => {
-                // Read a string literal.
-                let start = i + 1;
-                let mut j = start;
-                while j < bytes.len() && bytes[j] != b'"' {
-                    j += 1;
-                }
-                let value = &input[start..j.min(bytes.len())];
-                // Heuristic: keys are followed by ':' and start a key-value
-                // pair; only "text" values are rendered.
-                let after = input[j.min(bytes.len() - 1)..].chars().nth(1);
-                if after == Some(':') {
-                    // A key, skip.
-                } else if !value.is_empty() && value.chars().next().map(|c| c.is_alphanumeric()).unwrap_or(false) {
-                    out.push_str(value);
-                }
-                i = j;
+        if bytes[i] == b'"' {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j] != b'"' {
+                j += 1;
             }
-            _ => {}
+            let value = &input[start..j.min(bytes.len())];
+            let after = input.get(j.min(bytes.len().saturating_sub(1))..).and_then(|s| s.chars().nth(1));
+            if after != Some(':')
+                && !value.is_empty()
+                && value.chars().next().map(|c| c.is_alphanumeric()).unwrap_or(false)
+            {
+                out.push_str(value);
+            }
+            i = j;
         }
         i += 1;
-    }
-}
-
-impl Game {
-    pub fn protocol_version(&self) -> i32 {
-        PROTOCOL_VERSION
     }
 }

@@ -164,3 +164,60 @@ pub fn draw_chat(renderer: &mut Renderer, lines: &[String], height: u32, theme: 
         y += line_height;
     }
 }
+
+/// Hotbar: nine slots, the selected one framed, block items drawn with their
+/// own texture from the block atlas.
+pub fn draw_hotbar(renderer: &mut Renderer, game: &crate::Game, width: u32, height: u32) {
+    const SLOTS: i32 = 9;
+    let scale = 2.0;
+    let slot = 20.0 * scale;
+    let gap = 2.0;
+    let total = SLOTS as f32 * (slot + gap) - gap;
+    let x0 = (width as f32 - total) * 0.5;
+    let y0 = height as f32 - slot - 8.0;
+
+    for index in 0..SLOTS {
+        let x = x0 + index as f32 * (slot + gap);
+        let selected = index == game.held_slot as i32;
+
+        renderer.push_hud_rect(x, y0, slot, slot, [0, 0, 0, 120]);
+        if selected {
+            // Frame around the active slot.
+            renderer.push_hud_rect(x - 2.0, y0 - 2.0, slot + 4.0, 2.0, [255, 255, 255, 200]);
+            renderer.push_hud_rect(x - 2.0, y0 + slot, slot + 4.0, 2.0, [255, 255, 255, 200]);
+            renderer.push_hud_rect(x - 2.0, y0, 2.0, slot, [255, 255, 255, 200]);
+            renderer.push_hud_rect(x + slot, y0, 2.0, slot, [255, 255, 255, 200]);
+        }
+
+        let item_slot = 36 + index as usize;
+        if let Some(item) = game.inventory.get(item_slot) {
+            if !item.is_empty() {
+                if let Some(uv) = game.block_icon_uv(item.item_id) {
+                    renderer.push_hud_block_quad(
+                        x + 2.0,
+                        y0 + 2.0,
+                        slot - 4.0,
+                        slot - 4.0,
+                        uv,
+                        [255, 255, 255, 255],
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Chat input line at the bottom of the screen.
+pub fn draw_chat_input(
+    renderer: &mut Renderer,
+    input: &str,
+    width: u32,
+    height: u32,
+    theme: &HudTheme,
+) {
+    let scale = theme.text_scale;
+    let y = height as f32 - 14.0 - GLYPH_PX * scale;
+    renderer.push_hud_rect(0.0, y - 4.0, width as f32, GLYPH_PX * scale + 8.0, [0, 0, 0, 160]);
+    let text = format!("> {input}_");
+    draw_text_shadowed(renderer, &text, 4.0, y, scale, [255, 255, 255, 255]);
+}

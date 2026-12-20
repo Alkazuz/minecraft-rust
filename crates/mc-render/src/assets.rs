@@ -41,9 +41,34 @@ impl Image {
     }
 }
 
+/// A zip archive opened on demand and kept open for the session.
+struct ZipPack {
+    path: PathBuf,
+    archive: parking_lot::Mutex<Option<ZipArchive<File>>>,
+}
+
+impl ZipPack {
+    fn new(path: PathBuf) -> Self {
+        Self { path, archive: parking_lot::Mutex::new(None) }
+    }
+
+    fn read(&self, name: &str) -> Option<Vec<u8>> {
+        let mut guard = self.archive.lock();
+        if guard.is_none() {
+            let file = File::open(&self.path).ok()?;
+            *guard = Some(ZipArchive::new(file).ok()?);
+        }
+        let archive = guard.as_mut()?;
+        let mut entry = archive.by_name(name).ok()?;
+        let mut bytes = Vec::with_capacity(entry.size() as usize);
+        entry.read_to_end(&mut bytes).ok()?;
+        Some(bytes)
+    }
+}
+
 enum Pack {
     Dir(PathBuf),
-    Zip(PathBuf),
+    Zip(ZipPack),
 }
 
 pub struct Assets {
@@ -70,7 +95,7 @@ impl Assets {
             if pack.is_dir() {
                 packs.push(Pack::Dir(pack.clone()));
             } else if pack.is_file() {
-                packs.push(Pack::Zip(pack.clone()));
+                packs.push(Pack::Zip(ZipPack::new(pack.clone())));
             } else {
                 log::warn!("resource pack not found: {}", pack.display());
             }
@@ -95,15 +120,28 @@ impl Assets {
                 if path.is_dir() {
                     packs.push(Pack::Dir(path));
                 } else {
-                    packs.push(Pack::Zip(path));
+                    packs.push(Pack::Zip(ZipPack::new(path)));
                 }
             }
         }
 
+        // In 1.8 the block/entity textures live inside the client jar rather
+        // than in the asset store, so the jar is the last-resort source.
+        let pack_count = packs.len();
+        if let Some(jar) = find_vanilla_jar(minecraft_dir) {
+            log::info!("vanilla client jar: {}", jar.display());
+            packs.push(Pack::Zip(ZipPack::new(jar)));
+        } else {
+            log::warn!(
+                "no 1.8 client jar found next to {}; textures will only come from resource packs",
+                minecraft_dir.display()
+            );
+        }
+
         log::info!(
-            "assets: {} objects, {} resource pack(s) over vanilla at {}",
+            "assets: {} index entries, {} resource pack(s) over vanilla at {}",
             index.len(),
-            packs.len(),
+            pack_count,
             assets_root.display()
         );
 
@@ -175,7 +213,11 @@ impl Assets {
             .iter()
             .map(|p| match p {
                 Pack::Dir(d) => d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-                Pack::Zip(z) => z.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                Pack::Zip(z) => z
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
             })
             .collect()
     }
@@ -229,15 +271,12 @@ fn load_index(assets_root: &Path) -> Option<HashMap<String, String>> {
 fn read_from_pack(pack: &Pack, path: &str) -> Option<Vec<u8>> {
     match pack {
         Pack::Dir(dir) => std::fs::read(dir.join(path)).ok(),
-        Pack::Zip(zip) => {
-            let file = File::open(zip).ok()?;
-            let mut archive = ZipArchive::new(file).ok()?;
-            let mut entry = archive.by_name(path).ok()?;
-            let mut bytes = Vec::with_capacity(entry.size() as usize);
-            entry.read_to_end(&mut bytes).ok()?;
-            Some(bytes)
-        }
+        Pack::Zip(zip) => zip.read(path),
     }
+}
+
+pub fn decode_png_public(bytes: &[u8]) -> std::result::Result<Image, String> {
+    decode_png(bytes)
 }
 
 fn decode_png(bytes: &[u8]) -> std::result::Result<Image, String> {
@@ -277,4 +316,50 @@ fn decode_png(bytes: &[u8]) -> std::result::Result<Image, String> {
     };
 
     Ok(Image { width, height, pixels })
+}
+
+/// Finds the 1.8 client jar so textures inside it can be read.
+///
+/// Looks at `MC_JAR`, then `<minecraft>/versions/<name>/<name>.jar` for a
+/// version whose name starts with `1.8`, preferring `1.8.9`.
+pub fn find_vanilla_jar(minecraft_dir: &Path) -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("MC_JAR") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+
+    // Accept either the `.minecraft` directory or its `assets` child.
+    let base = if minecraft_dir.file_name().map(|n| n == "assets").unwrap_or(false) {
+        minecraft_dir.parent()?.to_path_buf()
+    } else {
+        minecraft_dir.to_path_buf()
+    };
+
+    let versions = base.join("versions");
+    let entries = std::fs::read_dir(&versions).ok()?;
+    let mut candidates: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("1.8") {
+                return None;
+            }
+            let jar = entry.path().join(format!("{name}.jar"));
+            jar.is_file().then_some(jar)
+        })
+        .collect();
+
+    candidates.sort_by_key(|path| {
+        let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        if name == "1.8.9" {
+            0
+        } else if name == "1.8.8" {
+            1
+        } else {
+            2
+        }
+    });
+    candidates.into_iter().next()
 }

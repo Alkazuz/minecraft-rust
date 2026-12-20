@@ -12,3 +12,5 @@ bytemuck.workspace = true
 mc-proto = { path = "../mc-proto" }
 mc-world = { path = "../mc-world" }
 mc-render = { path = "../mc-render" }
+uuid = { version = "1.29.3", features = ["v4"] }
+rodio = { version = "0.23.0", default-features = false, features = ["vorbis", "playback"] }

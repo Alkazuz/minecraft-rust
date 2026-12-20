@@ -22,6 +22,7 @@ pub fn run(
 ) -> anyhow::Result<()> {
     let assets = Assets::new(assets_dir, resource_packs);
     let atlas = std::sync::Arc::new(atlas::build(&assets, &[]));
+    let entity_atlas = atlas::build_entity_atlas(&assets);
     println!(
         "atlas: {}x{} ({}px cells, {} animated textures, {} resource packs)",
         atlas.width,
@@ -31,7 +32,7 @@ pub fn run(
         assets.pack_names().len()
     );
 
-    let mut game = Game::new(atlas, view_distance, 2);
+    let mut game = Game::new(atlas, &entity_atlas.rects, view_distance, 2);
     let (tx, rx) = channel();
     let handle = net::spawn(server.0.clone(), server.1, username.clone(), false, tx);
     game.connect(server.0.clone(), server.1, username, rx, handle);
@@ -58,9 +59,10 @@ pub fn run(
             last_report = now;
             let p = &game.player.motion;
             println!(
-                "t={:>5.1}s chunks={:<4} pos=({:>9.3},{:>8.3},{:>9.3}) yaw={:>7.2} ground={} state={:?} chat={}",
+                "t={:>5.1}s chunks={:<4} ents={:<3} pos=({:>9.3},{:>8.3},{:>9.3}) yaw={:>7.2} ground={} state={:?} chat={}",
                 start.elapsed().as_secs_f32(),
                 game.world.chunk_count(),
+                game.entities.len(),
                 p.pos[0],
                 p.pos[1],
                 p.pos[2],

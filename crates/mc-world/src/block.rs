@@ -740,3 +740,124 @@ pub fn collision_boxes(id: u16, meta: u8, x: i32, y: i32, z: i32, out: &mut Vec<
         Kind::Cobweb | Kind::Fire | Kind::Cross | Kind::Liquid | Kind::Invisible | Kind::Air => {}
     }
 }
+
+/// Tool that harvests a block fastest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    None,
+    Pickaxe,
+    Axe,
+    Shovel,
+}
+
+/// Vanilla block hardness (time to break by hand, in seconds). Negative means
+/// unbreakable. Values line up with the 1.8 block table closely enough that
+/// mining times match what the server expects.
+pub fn hardness(id: u16) -> f32 {
+    match id {
+        // Unbreakable.
+        7 | 34 | 36 | 51 | 90 | 117 | 164 => -1.0,
+        // Instant (plants, torches, redstone components, plates, crops).
+        0 | 6 | 26 | 27 | 28 | 30 | 31 | 32 | 37 | 38 | 39 | 40 | 50 | 59 | 63 | 65 | 68
+        | 69 | 75 | 76 | 77 | 78 | 83 | 93 | 94 | 104 | 105 | 106 | 111 | 115 | 125 | 128
+        | 130 | 138 | 139 | 140 | 141 | 147 | 148 | 149 | 155 | 157 | 161 | 162 | 173 | 175
+        | 181..=185 => 0.0,
+        8 | 9 | 10 | 11 => -1.0,
+        // Soft ground.
+        2 | 3 | 12 | 13 | 35 | 60 | 79 | 80 | 82 | 88 | 110 | 168 | 172 | 174 => 0.5,
+        // Wood.
+        5 | 17 | 18 | 20 | 43 | 44 | 47 | 53 | 54 | 58 | 61 | 62 | 64 | 66 | 72 | 84
+        | 85 | 95 | 96 | 101 | 102 | 107 | 123 | 124 | 126 | 132 | 133 | 134 | 153 | 154
+        | 158 | 163 | 165 | 169 | 186..=197 => 0.8,
+        // Stone family.
+        1 | 4 | 21 | 22 | 41 | 42 | 45 | 48 | 57 | 67 | 87 | 89 | 98 | 108 | 109 | 112
+        | 113 | 114 | 121 | 122 | 131 | 137 | 150 | 152 | 156 | 159 | 160 | 166 | 167 | 170
+        | 171 | 179 | 180 => 1.5,
+        23 | 25 | 29 | 33 | 99 | 100 | 103 | 143 | 145 | 146 => 2.0,
+        // Ores and dense stone.
+        14 | 15 | 16 | 56 | 73 | 74 | 118 | 119 | 127 | 129 | 151 => 3.0,
+        52 => 5.0,
+        49 => 10.0,
+        _ => 1.0,
+    }
+}
+
+/// Which tool gets the vanilla speed bonus for a block.
+pub fn tool_for(id: u16) -> Tool {
+    match id {
+        // Pickaxe: stone, ores and the mineral blocks.
+        1 | 4 | 14 | 15 | 16 | 21 | 22 | 23 | 41 | 42 | 44 | 45 | 48 | 49 | 52 | 56 | 57
+        | 61 | 62 | 67 | 73 | 74 | 77 | 79 | 97 | 98 | 101 | 108 | 109 | 113 | 116 | 117
+        | 118 | 119 | 121 | 122 | 127 | 129 | 131 | 137 | 150 | 151 | 152 | 153 | 154
+        | 156 | 159 | 163 | 166 | 167 => Tool::Pickaxe,
+        // Axe: wood, plants and wooden blocks.
+        5 | 17 | 25 | 26 | 29 | 33 | 34 | 43 | 47 | 53 | 54 | 58 | 63 | 64 | 65 | 68 | 69
+        | 70 | 71 | 72 | 84 | 85 | 86 | 91 | 96 | 99 | 100 | 103 | 107 | 123 | 124 | 125
+        | 132 | 133 | 134 | 135 | 143 | 144 | 161 | 162 | 168 | 173 | 181..=189 => Tool::Axe,
+        // Shovel: dirt, sand, snow, gravel.
+        2 | 3 | 12 | 13 | 24 | 60 | 80 | 82 | 88 | 110 | 172 => Tool::Shovel,
+        _ => Tool::None,
+    }
+}
+
+/// Efficiency bonus of the held item against a block, as the vanilla client
+/// applies it (bare hand = 1.0).
+pub fn tool_speed(item_id: i16, block_id: u16) -> f32 {
+    let wanted = tool_for(block_id);
+    if wanted == Tool::None {
+        return 1.0;
+    }
+    let (kind, speed) = match item_id {
+        // wooden
+        270 => (Tool::Pickaxe, 2.0),
+        271 => (Tool::Axe, 2.0),
+        269 => (Tool::Shovel, 2.0),
+        // stone
+        274 => (Tool::Pickaxe, 4.0),
+        275 => (Tool::Axe, 4.0),
+        273 => (Tool::Shovel, 4.0),
+        // iron
+        257 => (Tool::Pickaxe, 6.0),
+        258 => (Tool::Axe, 6.0),
+        256 => (Tool::Shovel, 6.0),
+        // diamond
+        278 => (Tool::Pickaxe, 8.0),
+        279 => (Tool::Axe, 8.0),
+        277 => (Tool::Shovel, 8.0),
+        // gold
+        285 => (Tool::Pickaxe, 12.0),
+        286 => (Tool::Axe, 12.0),
+        284 => (Tool::Shovel, 12.0),
+        _ => return 1.0,
+    };
+    if kind == wanted {
+        speed
+    } else {
+        1.0
+    }
+}
+
+/// True when the block is harvested by hand quickly (plants, torches, ...).
+pub fn is_instant(id: u16) -> bool {
+    matches!(id, 31 | 32 | 37 | 38 | 39 | 40 | 50 | 51 | 59 | 63 | 65 | 69 | 75 | 76 | 78 | 83 | 106 | 111 | 115 | 130 | 139 | 140 | 141 | 175)
+}
+
+/// Vanilla sound group for a block, used for dig/step/place sounds.
+pub fn sound_group(id: u16) -> &'static str {
+    match id {
+        1 | 4 | 7 | 14 | 15 | 16 | 21 | 22 | 23 | 41 | 42 | 45 | 48 | 49 | 52 | 56 | 57 | 61
+        | 62 | 67 | 73 | 74 | 87 | 89 | 98 | 108 | 109 | 112 | 113 | 114 | 121 | 122 | 127
+        | 129 | 131 | 137 | 150 | 151 | 152 | 153 | 154 | 156 | 166 | 167 | 170 | 171 | 180 => {
+            "stone"
+        }
+        5 | 17 | 25 | 26 | 27 | 28 | 43 | 47 | 53 | 54 | 58 | 63 | 64 | 65 | 66 | 68 | 69
+        | 70 | 72 | 75 | 76 | 77 | 84 | 85 | 93 | 94 | 107 | 123 | 124 | 126 | 132 | 133 | 134
+        | 135 | 141 | 143 | 144 | 147 | 148 | 155 | 161 | 162 | 163 | 181..=197 => "wood",
+        2 | 3 | 6 | 31 | 32 | 37 | 38 | 39 | 40 | 60 | 110 | 111 | 173 | 175 => "grass",
+        12 | 24 | 88 | 179 => "sand",
+        13 | 82 => "gravel",
+        18 | 19 | 20 | 30 | 35 | 95 | 96 | 101 | 102 | 106 | 158 | 159 | 160 => "cloth",
+        78 | 79 | 80 | 172 | 174 => "snow",
+        _ => "stone",
+    }
+}

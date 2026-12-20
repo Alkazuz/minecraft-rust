@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use mc_client::hud::{self, DebugStats, HudTheme};
-use mc_client::{ConnectionState, Game, Timer};
+use mc_client::{ConnectionState, Game, SoundEngine, Timer};
 use mc_proto::net;
 use mc_render::assets::Assets;
 use mc_render::atlas;
@@ -18,7 +18,7 @@ use mc_render::camera::Camera;
 use mc_render::Renderer;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{DeviceEvent, ElementState, WindowEvent};
+use winit::event::{DeviceEvent, ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
@@ -71,8 +71,11 @@ struct State {
 
     fps_counter: perf::FpsCounter,
     frame_started: Instant,
-    packet_estimate: u64,
     reported_meshes: bool,
+
+    /// `Some` while the chat line is open for typing.
+    chat_input: Option<String>,
+    sound: SoundEngine,
 }
 
 impl ApplicationHandler for App {
@@ -92,20 +95,25 @@ impl ApplicationHandler for App {
         );
 
         let instance = wgpu::Instance::default();
-        let surface = instance
-            .create_surface(window.clone())
-            .expect("create surface");
+        let surface = instance.create_surface(window.clone()).expect("create surface");
 
         let assets = Assets::new(&self.args.assets_dir, &self.args.resource_packs);
         let atlas = Arc::new(atlas::build(&assets, &[]));
+        let entity_atlas = atlas::build_entity_atlas(&assets);
         log::info!(
-            "atlas {}x{} ({} px cells, {} animated)",
+            "atlas {}x{} ({} px cells, {} animated), entity atlas {}x{}",
             atlas.width,
             atlas.height,
             atlas.cell,
-            atlas.animated.len()
+            atlas.animated.len(),
+            entity_atlas.width,
+            entity_atlas.height
         );
 
+        let sound = SoundEngine::new(std::sync::Arc::new(Assets::new(
+            &self.args.assets_dir,
+            &self.args.resource_packs,
+        )));
         let font = assets.font();
         let renderer = Renderer::new(
             &instance,
@@ -113,10 +121,16 @@ impl ApplicationHandler for App {
             window.inner_size().width,
             window.inner_size().height,
             &atlas,
+            &entity_atlas,
             font,
         );
 
-        let mut game = Game::new(atlas, self.args.view_distance, self.args.mesh_threads);
+        let mut game = Game::new(
+            atlas,
+            &entity_atlas.rects,
+            self.args.view_distance,
+            self.args.mesh_threads,
+        );
 
         if let Some((host, port)) = &self.args.server {
             let (tx, rx) = channel();
@@ -145,8 +159,9 @@ impl ApplicationHandler for App {
             sensitivity: 0.12,
             fps_counter: perf::FpsCounter::default(),
             frame_started: Instant::now(),
-            packet_estimate: 0,
             reported_meshes: false,
+            chat_input: None,
+            sound,
         };
         state.grab_mouse(true);
         self.state = Some(state);
@@ -165,18 +180,44 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                let PhysicalKey::Code(code) = event.physical_key else { return };
+                let physical = event.physical_key;
                 if event.state == ElementState::Pressed {
-                    state.keys.insert(code);
-                    state.on_key_pressed(code);
-                } else {
+                    if let PhysicalKey::Code(code) = physical {
+                        state.keys.insert(code);
+                    }
+                    state.on_key_pressed(physical, event.text.as_deref());
+                } else if let PhysicalKey::Code(code) = physical {
                     state.keys.remove(&code);
                 }
                 state.apply_input();
             }
+            WindowEvent::MouseInput { state: button_state, button, .. } => {
+                let pressed = button_state == ElementState::Pressed;
+                match button {
+                    MouseButton::Left => state.game.attack = pressed,
+                    MouseButton::Right => state.game.use_item = pressed,
+                    _ => {}
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if state.grabbed {
+                    let steps = match delta {
+                        winit::event::MouseScrollDelta::LineDelta(_, y) => y.round() as i8,
+                        winit::event::MouseScrollDelta::PixelDelta(pos) => {
+                            (pos.y / 40.0).round() as i8
+                        }
+                    };
+                    if steps != 0 {
+                        let next = (state.game.held_slot - steps).rem_euclid(9);
+                        state.game.select_slot(next);
+                    }
+                }
+            }
             WindowEvent::Focused(focused) => {
                 if !focused {
                     state.grab_mouse(false);
+                    state.game.attack = false;
+                    state.game.use_item = false;
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -194,7 +235,7 @@ impl ApplicationHandler for App {
     ) {
         let Some(state) = self.state.as_mut() else { return };
         if let DeviceEvent::MouseMotion { delta } = event {
-            if state.grabbed {
+            if state.grabbed && state.chat_input.is_none() {
                 state.camera.yaw += delta.0 as f32 * state.sensitivity;
                 state.camera.pitch += delta.1 as f32 * state.sensitivity;
                 state.camera.pitch = state.camera.pitch.clamp(-90.0, 90.0);
@@ -222,7 +263,37 @@ impl State {
         }
     }
 
-    fn on_key_pressed(&mut self, code: KeyCode) {
+    fn on_key_pressed(&mut self, physical: PhysicalKey, text: Option<&str>) {
+        // While the chat line is open, keys belong to the text field.
+        if self.chat_input.is_some() {
+            let PhysicalKey::Code(code) = physical else { return };
+            match code {
+                KeyCode::Escape => self.chat_input = None,
+                KeyCode::Enter | KeyCode::NumpadEnter => {
+                    if let Some(line) = self.chat_input.take() {
+                        if !line.is_empty() {
+                            self.game.send_chat(&line);
+                        }
+                    }
+                    self.grab_mouse(true);
+                }
+                KeyCode::Backspace => {
+                    if let Some(line) = self.chat_input.as_mut() {
+                        line.pop();
+                    }
+                }
+                _ => {
+                    if let (Some(line), Some(text)) = (self.chat_input.as_mut(), text) {
+                        if !text.chars().any(|c| c.is_control()) {
+                            line.push_str(text);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        let PhysicalKey::Code(code) = physical else { return };
         match code {
             KeyCode::Escape => {
                 if self.grabbed {
@@ -238,7 +309,29 @@ impl State {
                     None
                 });
             }
-            KeyCode::F1 => self.theme.text_scale = if self.theme.text_scale > 1.0 { 1.0 } else { 2.0 },
+            KeyCode::F1 => {
+                self.theme.text_scale = if self.theme.text_scale > 1.0 { 1.0 } else { 2.0 }
+            }
+            KeyCode::KeyT | KeyCode::Slash => {
+                self.chat_input =
+                    Some(if code == KeyCode::Slash { "/".into() } else { String::new() });
+                let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+                self.window.set_cursor_visible(true);
+            }
+            KeyCode::Digit1 => self.game.select_slot(0),
+            KeyCode::Digit2 => self.game.select_slot(1),
+            KeyCode::Digit3 => self.game.select_slot(2),
+            KeyCode::Digit4 => self.game.select_slot(3),
+            KeyCode::Digit5 => self.game.select_slot(4),
+            KeyCode::Digit6 => self.game.select_slot(5),
+            KeyCode::Digit7 => self.game.select_slot(6),
+            KeyCode::Digit8 => self.game.select_slot(7),
+            KeyCode::Digit9 => self.game.select_slot(8),
+            KeyCode::KeyF => {
+                if self.game.player.motion.allow_flying {
+                    self.game.player.motion.flying = !self.game.player.motion.flying;
+                }
+            }
             _ => {
                 if !self.grabbed {
                     self.grab_mouse(true);
@@ -248,6 +341,18 @@ impl State {
     }
 
     fn apply_input(&mut self) {
+        if self.chat_input.is_some() {
+            let input = &mut self.game.player.input;
+            input.forward = false;
+            input.back = false;
+            input.left = false;
+            input.right = false;
+            input.jump = false;
+            input.sneak = false;
+            input.sprint = false;
+            return;
+        }
+
         let keys = &self.keys;
         let has = |code: KeyCode| keys.contains(&code);
         let input = &mut self.game.player.input;
@@ -256,8 +361,8 @@ impl State {
         input.left = has(KeyCode::KeyA);
         input.right = has(KeyCode::KeyD);
         input.jump = has(KeyCode::Space);
-        input.sneak = has(KeyCode::ShiftLeft) || has(KeyCode::ControlLeft);
-        input.sprint = has(KeyCode::ShiftLeft) || has(KeyCode::ControlLeft);
+        input.sneak = has(KeyCode::ShiftLeft);
+        input.sprint = has(KeyCode::ControlLeft);
     }
 
     fn frame(&mut self, now: Instant) {
@@ -274,6 +379,11 @@ impl State {
         self.game.poll_network();
         self.game.update_meshes(&mut self.renderer);
 
+        // Sound events queued by this tick's interaction and movement.
+        for (path, volume) in std::mem::take(&mut self.game.sounds) {
+            self.sound.play(&path, volume);
+        }
+
         if !self.reported_meshes && self.renderer.mesh_count() > 0 {
             self.reported_meshes = true;
             log::info!(
@@ -282,6 +392,7 @@ impl State {
                 self.game.world.chunk_count()
             );
         }
+
         self.renderer.update_animations(self.fps_counter.elapsed_ms());
 
         // Camera follows the player's eye.
@@ -296,9 +407,17 @@ impl State {
         self.camera.pitch = player.motion.pitch;
         self.camera.update();
 
+        // Entity and selection geometry for this frame.
+        let partial = self.timer.render_partial_ticks;
+        let camera_pos = self.camera.pos;
+        self.renderer
+            .set_entity_vertices(self.game.build_entity_geometry(camera_pos, partial));
+        self.renderer.set_outline_vertices(self.game.build_outline());
+
         let (width, height) = (self.renderer.config.width, self.renderer.config.height);
         self.renderer.begin_hud();
         hud::draw_crosshair(&mut self.renderer, width, height);
+        hud::draw_hotbar(&mut self.renderer, &self.game, width, height);
 
         if self.show_debug {
             let stats = DebugStats {
@@ -315,7 +434,7 @@ impl State {
                 gpu_bytes: self.renderer.gpu_bytes,
                 chunk_bytes: self.game.world.chunk_bytes(),
                 rss_mb: perf::resident_mb(),
-                packet_count: self.packet_estimate,
+                packet_count: self.game.entities.len() as u64,
                 tick: self.game.tick_count,
                 view_distance: self.game.view_distance,
                 sprinting: player.motion.sprinting,
@@ -328,6 +447,10 @@ impl State {
         }
 
         hud::draw_chat(&mut self.renderer, &self.game.chat, height, &self.theme);
+
+        if let Some(input) = &self.chat_input {
+            hud::draw_chat_input(&mut self.renderer, input, width, height, &self.theme);
+        }
 
         if let Some(reason) = &self.game.disconnect_reason {
             if self.game.state == ConnectionState::Disconnected {
@@ -347,9 +470,10 @@ impl State {
         self.renderer.render(&self.camera, sky, self.game.sky_light);
 
         self.window.set_title(&format!(
-            "RustCraft 1.8.8 — {} fps — {} chunks",
+            "RustCraft 1.8.8 — {} fps — {} chunks — {} entities",
             self.fps_counter.fps(),
-            self.game.world.chunk_count()
+            self.game.world.chunk_count(),
+            self.game.entities.len()
         ));
     }
 }
