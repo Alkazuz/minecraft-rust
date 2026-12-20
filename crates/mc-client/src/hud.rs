@@ -182,7 +182,7 @@ fn draw_item(renderer: &mut Renderer, game: &crate::Game, item: &Slot, x: f32, y
         return;
     }
     if item.item_id < 256 {
-        if let Some(uv) = game.block_icon_uv(item.item_id) {
+        if let Some(uv) = game.block_icon_uv(item.item_id, item.damage) {
             renderer.push_hud_block_quad(x, y, size, size, uv, [255, 255, 255, 255]);
             return;
         }

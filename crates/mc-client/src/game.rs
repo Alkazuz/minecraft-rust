@@ -75,6 +75,8 @@ pub struct Game {
 
     /// Chunks whose mesh must be rebuilt after a block change.
     dirty_sections: Vec<(i32, i32, u8)>,
+    /// Sky light factor the uploaded meshes were lit with.
+    meshed_sky: f32,
 }
 
 impl Game {
@@ -117,6 +119,7 @@ impl Game {
             attack: false,
             use_item: false,
             dirty_sections: Vec::new(),
+            meshed_sky: 1.0,
         }
     }
 
@@ -154,12 +157,16 @@ impl Game {
         self.item_atlas.icon(item_id, damage)
     }
 
-    /// UV rectangle of a block item icon, for the hotbar.
-    pub fn block_icon_uv(&self, item_id: i16) -> Option<[f32; 4]> {
+    /// UV rectangle of a block item icon, for the hotbar and the windows.
+    ///
+    /// The stack's damage value is the block metadata, so colour variants
+    /// (wool, stained clay, wood types) show the right texture.
+    pub fn block_icon_uv(&self, item_id: i16, damage: i16) -> Option<[f32; 4]> {
         if !(1..=197).contains(&item_id) {
             return None;
         }
-        let rect = self.atlas.face_rects[((item_id as u16) << 4) as usize][2];
+        let state = ((item_id as u16) << 4) | (damage as u16 & 0x0F);
+        let rect = self.atlas.face_rects[state as usize][2];
         Some([rect.u0, rect.v0, rect.u1, rect.v1])
     }
 
@@ -176,6 +183,39 @@ impl Game {
     /// True while a container GUI is on screen (the hotbar is hidden then).
     pub fn window_open(&self) -> bool {
         self.window.is_some()
+    }
+
+    /// Fills the hotbar and the main inventory with a spread of items so the
+    /// icon atlas can be checked without a server handing anything out.
+    pub fn fill_demo_inventory(&mut self) {
+        use mc_proto::packet::Slot;
+        let demo: &[(i16, i16, i8)] = &[
+            (1, 0, 64),      // stone
+            (276, 0, 1),     // diamond sword
+            (260, 0, 5),     // apple
+            (263, 0, 32),    // coal
+            (50, 0, 12),     // torch
+            (265, 0, 48),    // iron ingot
+            (35, 14, 64),    // red wool
+            (20, 0, 30),     // glass
+            (4, 0, 64),      // cobblestone
+            (264, 0, 9),     // diamond
+            (331, 0, 16),    // redstone
+            (345, 0, 1),     // compass
+            (348, 0, 24),    // glowstone dust
+            (297, 0, 3),     // bread
+            (368, 0, 4),     // ender pearl
+            (388, 0, 6),     // nether brick
+            (264, 1, 2),     // (unused id variant)
+            (373, 0, 1),     // potion
+        ];
+        for (index, (id, damage, count)) in demo.iter().enumerate() {
+            let slot = index % 36;
+            let target = if slot < 9 { 36 + slot } else { slot };
+            if let Some(entry) = self.inventory.get_mut(target) {
+                *entry = Slot { item_id: *id, count: *count, damage: *damage, nbt: vec![0] };
+            }
+        }
     }
 
     /// Opens the player's own inventory (window 0) without asking the server,
@@ -224,12 +264,9 @@ impl Game {
                 mode,
                 clicked_item,
             });
-            // Vanilla always confirms the transaction back to the server.
-            net.send(Serverbound::ConfirmTransaction {
-                window_id,
-                action_number,
-                accepted: true,
-            });
+            // The server answers with ConfirmTransaction and the client echoes
+            // it back (vanilla `handleConfirmTransaction`); sending it here
+            // would put our transaction counter out of step with the server.
         }
     }
 
@@ -517,6 +554,14 @@ impl Game {
                 }
             }
             Clientbound::ConfirmTransaction { window_id, action_id, accepted } => {
+                // Echo the server's verdict, exactly like the Java client.
+                if let Some(net) = &self.net {
+                    net.send(Serverbound::ConfirmTransaction {
+                        window_id,
+                        action_number: action_id,
+                        accepted,
+                    });
+                }
                 let snapshot = self.pending_clicks.remove(&action_id);
                 if !accepted {
                     // The server rejected the prediction: put the window back
@@ -568,6 +613,13 @@ impl Game {
         };
         light *= 1.0 - self.world.ambient_darkness;
         self.sky_light = light.clamp(0.05, 1.0);
+
+        // Light is baked into the vertex colours, so a change in daylight means
+        // the geometry has to be rebuilt.
+        if (self.sky_light - self.meshed_sky).abs() > 0.04 {
+            self.meshed_sky = self.sky_light;
+            self.meshes.invalidate_all();
+        }
     }
 
     /// One 20 Hz tick.

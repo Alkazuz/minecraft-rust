@@ -155,4 +155,11 @@ impl MeshScheduler {
     pub fn invalidate(&mut self, key: SectionKey) {
         self.uploaded.remove(&key);
     }
+
+    /// Re-meshes everything: used when the sky light changes, because the light
+    /// level is baked into the vertex colours (vanilla only swaps a lightmap
+    /// texture, we have geometry to rebuild).
+    pub fn invalidate_all(&mut self) {
+        self.uploaded.clear();
+    }
 }

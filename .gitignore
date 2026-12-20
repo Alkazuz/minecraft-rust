@@ -22,3 +22,7 @@
 *.swp
 .DS_Store
 Thumbs.db
+
+# Local capture/debug output
+*.png
+!assets/**/*.png

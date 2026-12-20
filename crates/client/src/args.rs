@@ -19,6 +19,8 @@ pub struct Args {
     pub screenshot_delay: f32,
     /// Opens the player inventory at start (used to check the GUI).
     pub open_inventory: bool,
+    /// Fills the inventory with sample stacks, to check the item icons.
+    pub demo_items: bool,
 }
 
 impl Default for Args {
@@ -38,6 +40,7 @@ impl Default for Args {
             screenshot: None,
             screenshot_delay: 8.0,
             open_inventory: false,
+            demo_items: false,
         }
     }
 }
@@ -85,6 +88,7 @@ impl Args {
                 }
                 "--auto-walk" => args.auto_walk = true,
                 "--open-inventory" => args.open_inventory = true,
+                "--demo-items" => args.demo_items = true,
                 "--screenshot" => {
                     let path = it
                         .next()

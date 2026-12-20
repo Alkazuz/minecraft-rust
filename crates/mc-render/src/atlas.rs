@@ -445,10 +445,19 @@ pub fn build_item_atlas(assets: &Assets) -> ItemAtlas {
             continue;
         }
         let path = format!("minecraft/textures/items/{name}.png");
-        let image = assets
-            .read(&path)
-            .and_then(|bytes| crate::assets::decode_png_public(&bytes).ok())
-            .unwrap_or_else(missing_texture);
+        let image = match assets.read(&path) {
+            Some(bytes) => match crate::assets::decode_png_public(&bytes) {
+                Ok(image) => image,
+                Err(e) => {
+                    log::warn!("item sprite {name}: {e}");
+                    missing_texture()
+                }
+            },
+            None => {
+                log::debug!("item sprite missing from the package: {path}");
+                missing_texture()
+            }
+        };
         loaded.push((name, image));
     }
 
@@ -464,8 +473,12 @@ pub fn build_item_atlas(assets: &Assets) -> ItemAtlas {
     for (index, (name, image)) in loaded.iter().enumerate() {
         let x = (index as u32 % columns) * cell;
         let y = (index as u32 / columns) * cell;
+        // Animated sprites (compass, clock, ...) are vertical strips of square
+        // frames; only the first frame belongs in the icon atlas. Sampling the
+        // whole strip lands on the transparent rows between frames.
+        let src_height = if image.height > image.width { image.width } else { image.height };
         for dy in 0..cell {
-            let sy = dy * image.height / cell;
+            let sy = dy * src_height / cell;
             for dx in 0..cell {
                 let sx = dx * image.width / cell;
                 let si = ((sy * image.width + sx) * 4) as usize;
@@ -685,5 +698,22 @@ pub fn item_texture(item_id: i16, damage: i16) -> Option<&'static str> {
             .iter()
             .find(|(id, _)| *id == item_id)
             .map(|(_, name)| *name),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn item_ids_resolve_to_sprite_names() {
+        assert_eq!(item_texture(1, 0), None, "blocks are not item sprites");
+        assert_eq!(item_texture(276, 0), Some("diamond_sword"));
+        assert_eq!(item_texture(345, 0), Some("compass"));
+        assert_eq!(item_texture(263, 0), Some("coal"));
+        assert_eq!(item_texture(263, 1), Some("charcoal"));
+        assert_eq!(item_texture(351, 14), Some("dye_powder_orange"));
+        assert_eq!(item_texture(349, 2), Some("fish_clownfish_raw"));
+        assert_eq!(item_texture(400, 0), None, "unknown ids draw nothing");
     }
 }

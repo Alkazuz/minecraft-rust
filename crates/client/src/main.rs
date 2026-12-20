@@ -82,6 +82,9 @@ struct State {
     captured: bool,
     /// Time since the window title and the memory counter were refreshed.
     title_ms: f32,
+    /// Whether a container was on screen last frame, to swap the cursor mode
+    /// when the server opens one on its own (chests, furnaces...).
+    window_was_open: bool,
     cached_rss_mb: f32,
     frame_count: u64,
     screenshot: Option<std::path::PathBuf>,
@@ -158,6 +161,9 @@ impl ApplicationHandler for App {
             self.args.mesh_threads,
         );
 
+        if self.args.demo_items {
+            game.fill_demo_inventory();
+        }
         if self.args.open_inventory {
             game.open_player_inventory();
         }
@@ -194,6 +200,7 @@ impl ApplicationHandler for App {
             mouse: (0.0, 0.0),
             captured: false,
             title_ms: 0.0,
+            window_was_open: false,
             cached_rss_mb: 0.0,
             frame_count: 0,
             screenshot: self.args.screenshot.clone(),
@@ -485,6 +492,20 @@ impl State {
         let t_tick = Instant::now();
 
         self.game.poll_network();
+
+        // A window opened by the server frees the cursor, and closing it grabs
+        // the cursor again unless the chat line is in use.
+        let open = self.game.window_open();
+        if open != self.window_was_open {
+            self.window_was_open = open;
+            if open {
+                self.grab_mouse(false);
+                self.game.attack = false;
+                self.game.use_item = false;
+            } else if self.chat_input.is_none() {
+                self.grab_mouse(true);
+            }
+        }
         let t_net = Instant::now();
         self.game.update_meshes(&mut self.renderer);
         let t_mesh = Instant::now();
