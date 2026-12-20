@@ -7,6 +7,7 @@ pub mod game;
 pub mod interaction;
 pub mod hud;
 pub mod mesh_sched;
+pub mod models;
 pub mod player;
 pub mod sound;
 pub mod timer;

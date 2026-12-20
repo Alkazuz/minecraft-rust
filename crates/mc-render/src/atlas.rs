@@ -262,15 +262,35 @@ pub const ENTITY_TEXTURES: &[(&str, &str)] = &[
     ("steve", "minecraft/textures/entity/steve.png"),
     ("alex", "minecraft/textures/entity/alex.png"),
     ("zombie", "minecraft/textures/entity/zombie/zombie.png"),
+    ("zombie_pigman", "minecraft/textures/entity/zombie_pigman.png"),
     ("skeleton", "minecraft/textures/entity/skeleton/skeleton.png"),
     ("creeper", "minecraft/textures/entity/creeper/creeper.png"),
     ("spider", "minecraft/textures/entity/spider/spider.png"),
+    ("cave_spider", "minecraft/textures/entity/spider/cave_spider.png"),
+    ("enderman", "minecraft/textures/entity/enderman/enderman.png"),
+    ("endermite", "minecraft/textures/entity/endermite.png"),
+    ("silverfish", "minecraft/textures/entity/silverfish.png"),
+    ("blaze", "minecraft/textures/entity/blaze.png"),
+    ("ghast", "minecraft/textures/entity/ghast/ghast.png"),
+    ("magma_cube", "minecraft/textures/entity/slime/magmacube.png"),
+    ("slime", "minecraft/textures/entity/slime/slime.png"),
+    ("iron_golem", "minecraft/textures/entity/iron_golem.png"),
+    ("snowman", "minecraft/textures/entity/snowman.png"),
+    ("witch", "minecraft/textures/entity/witch.png"),
+    ("wither", "minecraft/textures/entity/wither/wither.png"),
+    ("guardian", "minecraft/textures/entity/guardian.png"),
+    ("bat", "minecraft/textures/entity/bat.png"),
+    ("squid", "minecraft/textures/entity/squid.png"),
     ("pig", "minecraft/textures/entity/pig/pig.png"),
     ("sheep", "minecraft/textures/entity/sheep/sheep.png"),
     ("cow", "minecraft/textures/entity/cow/cow.png"),
-    ("chicken", "minecraft/textures/entity/chicken/chicken.png"),
+    ("mooshroom", "minecraft/textures/entity/cow/mooshroom.png"),
+    ("chicken", "minecraft/textures/entity/chicken.png"),
     ("wolf", "minecraft/textures/entity/wolf/wolf.png"),
-    ("villager", "minecraft/textures/entity/villager/villager.png"),
+    ("ocelot", "minecraft/textures/entity/cat/ocelot.png"),
+    ("horse", "minecraft/textures/entity/horse/horse_brown.png"),
+    ("rabbit", "minecraft/textures/entity/rabbit/brown.png"),
+    ("villager", "minecraft/textures/entity/villager/farmer.png"),
 ];
 
 pub fn build_entity_atlas(assets: &Assets) -> EntityAtlas {
@@ -326,7 +346,10 @@ pub fn build_entity_atlas(assets: &Assets) -> EntityAtlas {
             w: cell,
             h: cell,
         };
-        rects.insert(*name, (rect, cell, cell));
+        // The model addresses its texture in *source* pixels, so remember the
+        // real size: the cell may be larger (the atlas is as big as the largest
+        // texture).
+        rects.insert(*name, (rect, image.width, image.height));
     }
 
     EntityAtlas { width, height, pixels, rects }

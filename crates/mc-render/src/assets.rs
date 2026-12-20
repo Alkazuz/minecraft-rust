@@ -280,7 +280,10 @@ pub fn decode_png_public(bytes: &[u8]) -> std::result::Result<Image, String> {
 }
 
 fn decode_png(bytes: &[u8]) -> std::result::Result<Image, String> {
-    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    // Paletted skins (the villager, for one) and low-bit-depth greyscale have to
+    // be expanded before the pixels can go to the GPU.
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; reader.output_buffer_size().unwrap_or(0)];
     let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
@@ -311,7 +314,7 @@ fn decode_png(bytes: &[u8]) -> std::result::Result<Image, String> {
             out
         }
         png::ColorType::Indexed => {
-            return Err("indexed PNG (palette) is not supported by the decoder".into());
+            return Err("indexed PNG (palette) survived the expansion".into());
         }
     };
 

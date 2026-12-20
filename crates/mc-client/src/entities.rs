@@ -102,7 +102,8 @@ impl RemoteEntity {
             self.pos = self.target;
             self.yaw = self.target_yaw;
         }
-        self.head_yaw = wrap_180(self.head_yaw - self.yaw).abs() + self.yaw;
+        // Without a head-rotation packet the head simply follows the body.
+        self.head_yaw = self.yaw;
 
         // Walk cycle amplitude from horizontal speed.
         let speed = (self.velocity[0] * self.velocity[0] + self.velocity[2] * self.velocity[2]).sqrt();
@@ -170,11 +171,11 @@ impl EntityStore {
     }
 }
 
-/// Maps model-space UVs (in 16ths of a block) onto an atlas rectangle.
+/// Maps texture pixels onto a rectangle of the entity atlas.
 #[derive(Clone, Copy)]
 pub struct Skin {
     rect: Rect,
-    /// Texture width in pixels (skin layouts differ between 64x32 and 64x64).
+    /// Texture size in pixels (skin layouts differ between 64x32 and 64x64).
     tex_width: f32,
     tex_height: f32,
 }
@@ -196,20 +197,23 @@ impl Skin {
     }
 }
 
-/// One box of the model: size and position in model units (1 unit = 1/16 block),
-/// plus the skin rectangle that covers each face.
-struct Part {
-    /// Centre of the box in model space.
-    centre: [f32; 3],
-    size: [f32; 3],
-    /// Texture origin of the standard "box unwrap" layout.
-    uv: [f32; 2],
-    /// Rotation around the X axis in degrees (limbs swing while walking).
-    swing: f32,
-    /// Extra rotation around the Y axis, used by the head.
-    turn: f32,
-    /// Pivot for the swing rotation, in model space.
-    pivot: [f32; 3],
+/// How a mob is drawn: which vanilla model, which texture and how big.
+#[derive(Clone, Copy)]
+pub struct Appearance {
+    pub model: &'static str,
+    pub texture: &'static str,
+    /// Extra scale on top of the 0.9375 every living model gets.
+    pub scale: f32,
+    /// True for the models whose body is laid flat by `setRotationAngles`.
+    pub quadruped: bool,
+}
+
+const fn appearance(model: &'static str, texture: &'static str, scale: f32) -> Appearance {
+    Appearance { model, texture, scale, quadruped: false }
+}
+
+const fn quadruped(model: &'static str, texture: &'static str) -> Appearance {
+    Appearance { model, texture, scale: 1.0, quadruped: true }
 }
 
 /// Renders a set of entity models into `out`.
@@ -238,19 +242,18 @@ pub fn emit_entity(
         let pz = entity.pos[2];
 
         let yaw = entity.yaw + wrap_180(entity.target_yaw - entity.yaw) * partial_ticks;
-        let swing = entity.limb_swing;
         let head_yaw = wrap_180(entity.head_yaw - yaw);
 
         match &entity.kind {
             EntityKind::Player { .. } => {
                 if let Some(skin) = skins.get("steve") {
-                    emit_humanoid(out, skin, px, py, pz, yaw, swing, entity.limb_amount, head_yaw);
+                    draw(out, skin, "biped", false, [px, py, pz], yaw, entity.limb_swing, entity.limb_amount, head_yaw, 1.0);
                 }
             }
             EntityKind::Mob { mob_type, .. } => {
-                let (key, scale) = mob_appearance(*mob_type);
-                if let Some(skin) = skins.get(key) {
-                    emit_quadruped(out, skin, px, py, pz, yaw, swing, entity.limb_amount, scale);
+                let look = mob_appearance(*mob_type);
+                if let Some(skin) = skins.get(look.texture) {
+                    draw(out, skin, look.model, look.quadruped, [px, py, pz], yaw, entity.limb_swing, entity.limb_amount, head_yaw, look.scale);
                 }
             }
             EntityKind::Object { .. } => {
@@ -262,192 +265,210 @@ pub fn emit_entity(
     }
 }
 
-/// Humanoid: head, body, two arms, two legs, using the vanilla 64x64 skin layout.
-fn emit_humanoid(
+/// Draws one model at `origin`.
+#[allow(clippy::too_many_arguments)]
+fn draw(
     out: &mut Vec<Vertex>,
     skin: &Skin,
-    x: f64,
-    y: f64,
-    z: f64,
+    model_name: &str,
+    quadruped: bool,
+    origin: [f64; 3],
     yaw: f32,
     swing: f32,
     amount: f32,
     head_yaw: f32,
-) {
-    // `RendererLivingEntity.doRender` scales every living model by 0.9375, so a
-    // 32-unit model stands 1.875 blocks tall instead of 2.
-    let scale = (1.0 / 16.0) * 0.9375;
-    let origin = [x as f32, y as f32, z as f32];
-    let yaw_rad = yaw.to_radians();
-
-    // `ModelBiped.setRotationAngles`: arms and legs swing out of phase.
-    let phase = (swing * 0.6662).sin_cos();
-    let (sin_s, cos_s) = phase;
-    let arm_r = (cos_s * amount * 57.29578).max(-60.0).min(60.0);
-    let arm_l = (-cos_s * amount * 57.29578).max(-60.0).min(60.0);
-    let _ = sin_s;
-    let parts = [
-        // head: 8x8x8 at the top, turned towards where the entity is looking
-        Part { centre: [0.0, 28.0, 0.0], size: [8.0, 8.0, 8.0], uv: [0.0, 0.0], swing: 0.0, turn: head_yaw, pivot: [0.0, 24.0, 0.0] },
-        // body: 8x12x4
-        Part { centre: [0.0, 18.0, 0.0], size: [8.0, 12.0, 4.0], uv: [16.0, 16.0], swing: 0.0, turn: 0.0, pivot: [0.0, 24.0, 0.0] },
-        // right arm
-        Part { centre: [-6.0, 18.0, 0.0], size: [4.0, 12.0, 4.0], uv: [40.0, 16.0], swing: arm_r, turn: 0.0, pivot: [-6.0, 22.0, 0.0] },
-        // left arm
-        Part { centre: [6.0, 18.0, 0.0], size: [4.0, 12.0, 4.0], uv: [32.0, 48.0], swing: arm_l, turn: 0.0, pivot: [6.0, 22.0, 0.0] },
-        // right leg
-        Part { centre: [-2.0, 6.0, 0.0], size: [4.0, 12.0, 4.0], uv: [0.0, 16.0], swing: arm_l, turn: 0.0, pivot: [-2.0, 12.0, 0.0] },
-        // left leg
-        Part { centre: [2.0, 6.0, 0.0], size: [4.0, 12.0, 4.0], uv: [16.0, 48.0], swing: arm_r, turn: 0.0, pivot: [2.0, 12.0, 0.0] },
-    ];
-
-    for part in &parts {
-        emit_part(out, skin, origin, yaw_rad, scale, part);
-    }
-}
-
-/// Quadruped used for mobs: body, head and four legs.
-fn emit_quadruped(
-    out: &mut Vec<Vertex>,
-    skin: &Skin,
-    x: f64,
-    y: f64,
-    z: f64,
-    yaw: f32,
-    swing: f32,
-    amount: f32,
     scale_mul: f32,
 ) {
-    let scale = (1.0 / 16.0) * scale_mul * 0.9375;
-    let origin = [x as f32, y as f32, z as f32];
-    let yaw_rad = yaw.to_radians();
-    let limb = amount * 45.0;
-    let _ = swing;
-
-    let parts = [
-        Part { centre: [0.0, 14.0, 0.0], size: [8.0, 8.0, 16.0], uv: [28.0, 8.0], swing: 0.0, turn: 0.0, pivot: [0.0, 14.0, 0.0] },
-        Part { centre: [0.0, 17.0, -10.0], size: [8.0, 8.0, 8.0], uv: [0.0, 0.0], swing: 0.0, turn: 0.0, pivot: [0.0, 17.0, -6.0] },
-        Part { centre: [-3.0, 6.0, -6.0], size: [4.0, 12.0, 4.0], uv: [0.0, 16.0], swing: limb, turn: 0.0, pivot: [-3.0, 12.0, -6.0] },
-        Part { centre: [3.0, 6.0, -6.0], size: [4.0, 12.0, 4.0], uv: [0.0, 16.0], swing: -limb, turn: 0.0, pivot: [3.0, 12.0, -6.0] },
-        Part { centre: [-3.0, 6.0, 6.0], size: [4.0, 12.0, 4.0], uv: [0.0, 16.0], swing: -limb, turn: 0.0, pivot: [-3.0, 12.0, 6.0] },
-        Part { centre: [3.0, 6.0, 6.0], size: [4.0, 12.0, 4.0], uv: [0.0, 16.0], swing: limb, turn: 0.0, pivot: [3.0, 12.0, 6.0] },
-    ];
-
-    for part in &parts {
-        emit_part(out, skin, origin, yaw_rad, scale, part);
-    }
-}
-
-
-/// Emits the six faces of one model part.
-///
-/// The UV layout follows the standard Minecraft box unwrap: from `uv`, the box
-/// occupies a rectangle of width `2*(depth + width)` and height `depth + height`.
-fn emit_part(out: &mut Vec<Vertex>, skin: &Skin, origin: [f32; 3], yaw: f32, scale: f32, part: &Part) {
-    let [cx, cy, cz] = part.centre;
-    let [sx, sy, sz] = part.size;
-    let half = [sx * 0.5, sy * 0.5, sz * 0.5];
-
-    let [ux, uy] = part.uv;
-    let w = sx;
-    let h = sy;
-    let d = sz;
-
-    // Face rectangles in texture pixels, following the vanilla unwrap order.
-    let faces: [([f32; 3], [[f32; 2]; 4]); 6] = [
-        // front (+Z)
-        ([0.0, 0.0, 1.0], [[ux + d, uy + d], [ux + d + w, uy + d], [ux + d + w, uy + d + h], [ux + d, uy + d + h]]),
-        // back (-Z)
-        ([0.0, 0.0, -1.0], [[ux + 2.0 * d + w, uy + d], [ux + 2.0 * d + 2.0 * w, uy + d], [ux + 2.0 * d + 2.0 * w, uy + d + h], [ux + 2.0 * d + w, uy + d + h]]),
-        // right (+X)
-        ([1.0, 0.0, 0.0], [[ux, uy + d], [ux + d, uy + d], [ux + d, uy + d + h], [ux, uy + d + h]]),
-        // left (-X)
-        ([-1.0, 0.0, 0.0], [[ux + d + w, uy + d], [ux + 2.0 * d + w, uy + d], [ux + 2.0 * d + w, uy + d + h], [ux + d + w, uy + d + h]]),
-        // top (+Y)
-        ([0.0, 1.0, 0.0], [[ux + d, uy], [ux + d + w, uy], [ux + d + w, uy + d], [ux + d, uy + d]]),
-        // bottom (-Y)
-        ([0.0, -1.0, 0.0], [[ux + d + w, uy], [ux + 2.0 * d + w, uy], [ux + 2.0 * d + w, uy + d], [ux + d + w, uy + d]]),
-    ];
-
-    let (sin_yaw, cos_yaw) = (yaw.sin(), yaw.cos());
-    let (sin_swing, cos_swing) = (part.swing.to_radians().sin(), part.swing.to_radians().cos());
-    let (sin_turn, cos_turn) = (part.turn.to_radians().sin(), part.turn.to_radians().cos());
-
-    // Rotate a model-space point: swing around the pivot (X axis), then yaw.
-    let transform = |p: [f32; 3]| -> [f32; 3] {
-        let mut local = [p[0] - part.pivot[0], p[1] - part.pivot[1], p[2] - part.pivot[2]];
-        // Head turn around the pivot's Y axis.
-        if part.turn != 0.0 {
-            local = [
-                local[0] * cos_turn + local[2] * sin_turn,
-                local[1],
-                -local[0] * sin_turn + local[2] * cos_turn,
-            ];
-        }
-        // Swing around the pivot's X axis.
-        let y1 = local[1] * cos_swing - local[2] * sin_swing;
-        let z1 = local[1] * sin_swing + local[2] * cos_swing;
-        let local = [local[0], y1, z1];
-        // Yaw around the entity origin.
-        let x2 = local[0] * cos_yaw - local[2] * sin_yaw;
-        let z2 = local[0] * sin_yaw + local[2] * cos_yaw;
-        [
-            origin[0] + (part.pivot[0] + x2) * scale,
-            origin[1] + (part.pivot[1] + local[1]) * scale,
-            origin[2] + (part.pivot[2] + z2) * scale,
-        ]
+    let Some(def) = crate::models::model(model_name) else {
+        return;
     };
+    // `RendererLivingEntity.doRender` scales every living model by 0.9375.
+    let scale = (1.0 / 16.0) * 0.9375 * scale_mul;
+    let origin = [origin[0] as f32, origin[1] as f32, origin[2] as f32];
+    let yaw = yaw.to_radians();
 
-    for (normal, uvs) in faces {
-        // Corner positions of this face on the box, counter-clockwise.
-        let corners = face_corners(normal, [cx, cy, cz], half);
-        let base = out.len() as u32;
-        let _ = base;
-        // Two triangles per face, emitted in draw order (no index buffer).
+    for boxdef in def.boxes {
+        // The hat/armor overlay copies the head and would z-fight with it.
+        if boxdef.group.contains("wear") || boxdef.group.contains("Armor") {
+            continue;
+        }
+        let [rx, ry] = group_rotation(boxdef.group, quadruped, swing, amount, head_yaw);
+        emit_box(out, skin, def, boxdef, origin, yaw, scale, rx.to_radians(), ry.to_radians());
+    }
+}
+
+/// Rotation of a model group, in degrees around X and Y.
+///
+/// Follows the vanilla `setRotationAngles` for the common families: the head
+/// follows where the mob looks, arms and legs swing out of phase while walking
+/// and a quadruped's body is turned 90 degrees so it lies flat.
+fn group_rotation(group: &str, quadruped: bool, swing: f32, amount: f32, head_yaw: f32) -> [f32; 2] {
+    let t = swing * 0.6662;
+    let lower = group.to_ascii_lowercase();
+    let right = lower.contains("right");
+    let left = lower.contains("left");
+
+    if lower.contains("head") {
+        return [0.0, head_yaw];
+    }
+    if lower.contains("arm") {
+        // `bipedRightArm` swings opposite to `bipedLeftArm`.
+        let phase = if right { t + std::f32::consts::PI } else { t };
+        return [phase.cos() * amount * 57.29578, 0.0];
+    }
+    if lower.contains("leg") {
+        let phase = if right || lower.ends_with('2') || lower.ends_with('3') {
+            t + std::f32::consts::PI
+        } else {
+            t
+        };
+        let _ = left;
+        return [phase.cos() * 1.4 * amount * 57.29578, 0.0];
+    }
+    if lower.contains("body") || lower.contains("torso") {
+        // `ModelQuadruped.setRotationAngles` lays the body down.
+        return [if quadruped { 90.0 } else { 0.0 }, 0.0];
+    }
+    if lower.contains("wing") {
+        return [0.0, 0.0];
+    }
+    [0.0, 0.0]
+}
+
+/// Emits the six faces of one box of a model.
+///
+/// `BoxDef` holds vanilla model-space numbers: y grows downwards and the box
+/// corner is relative to the group's rotation point. The mapping to our space is
+/// `(x, foot - y, -z)`, which turns the model around so that it faces +Z.
+#[allow(clippy::too_many_arguments)]
+fn emit_box(
+    out: &mut Vec<Vertex>,
+    skin: &Skin,
+    def: &crate::models::ModelDef,
+    b: &crate::models::BoxDef,
+    origin: [f32; 3],
+    yaw: f32,
+    scale: f32,
+    rx: f32,
+    ry: f32,
+) {
+    let [px, py, pz] = b.pivot;
+    let x1 = px + b.offset[0];
+    let y1 = py + b.offset[1];
+    let z1 = pz + b.offset[2];
+    let x2 = x1 + b.size[0];
+    let y2 = y1 + b.size[1];
+    let z2 = z1 + b.size[2];
+
+    // ModelBox vertex order.
+    let a = [x1, y1, z1];
+    let c = [x2, y1, z1];
+    let d = [x2, y2, z1];
+    let e = [x1, y2, z1];
+    let f = [x1, y1, z2];
+    let g = [x2, y1, z2];
+    let h = [x2, y2, z2];
+    let i = [x1, y2, z2];
+
+    let (w, hh, dd) = (b.size[0], b.size[1], b.size[2]);
+    let [u, v] = b.uv;
+    // Quads of `ModelBox`: (vertices, u1, v1, u2, v2).
+    let quads: [([ [f32; 3]; 4], f32, f32, f32, f32); 6] = [
+        ([g, c, d, h], u + dd + w, v + dd, u + dd + w + dd, v + dd + hh),
+        ([a, f, i, e], u, v + dd, u + dd, v + dd + hh),
+        ([g, f, a, c], u + dd, v, u + dd + w, v + dd),
+        ([d, e, i, h], u + dd + w, v + dd, u + dd + w + w, v),
+        ([c, a, e, d], u + dd, v + dd, u + dd + w, v + dd + hh),
+        ([f, g, h, i], u + 2.0 * dd + w, v + dd, u + 2.0 * dd + 2.0 * w, v + dd + hh),
+    ];
+
+    for (corners, u1, v1, u2, v2) in quads {
+        // Corners get the texture coordinates in this fixed order.
+        let uvs = [[u2, v1], [u1, v1], [u1, v2], [u2, v2]];
+        let mut order = [0usize, 1, 2, 3];
+        if b.mirror {
+            // `flipFace` reverses the quad; undo it so the winding stays put.
+            order.reverse();
+        }
+        let mut out_corners = [[0.0f32; 3]; 4];
+        for (slot, index) in order.into_iter().enumerate() {
+            out_corners[slot] = to_world(corners[index], b.pivot, def.foot, origin, yaw, scale, rx, ry);
+        }
         for index in [0usize, 1, 2, 0, 2, 3] {
-            let corner = corners[index];
-            let pos = transform(corner);
             let uv = skin.uv(uvs[index][0], uvs[index][1]);
-            out.push(Vertex { pos, uv, color: [255, 255, 255, 255] });
+            out.push(Vertex { pos: out_corners[index], uv, color: [255, 255, 255, 255] });
         }
     }
 }
 
-fn face_corners(normal: [f32; 3], centre: [f32; 3], half: [f32; 3]) -> [[f32; 3]; 4] {
-    let [cx, cy, cz] = centre;
-    let [hx, hy, hz] = half;
-    let (x0, x1) = (cx - hx, cx + hx);
-    let (y0, y1) = (cy - hy, cy + hy);
-    let (z0, z1) = (cz - hz, cz + hz);
-    if normal[2] > 0.0 {
-        [[x0, y1, z1], [x1, y1, z1], [x1, y0, z1], [x0, y0, z1]]
-    } else if normal[2] < 0.0 {
-        [[x1, y1, z0], [x0, y1, z0], [x0, y0, z0], [x1, y0, z0]]
-    } else if normal[0] > 0.0 {
-        [[x1, y1, z1], [x1, y1, z0], [x1, y0, z0], [x1, y0, z1]]
-    } else if normal[0] < 0.0 {
-        [[x0, y1, z0], [x0, y1, z1], [x0, y0, z1], [x0, y0, z0]]
-    } else if normal[1] > 0.0 {
-        [[x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1]]
-    } else {
-        [[x0, y0, z1], [x1, y0, z1], [x1, y0, z0], [x0, y0, z0]]
-    }
+/// Rotates a model-space point around its group pivot and moves it into the
+/// world: vanilla space -> our space (y up, feet at zero, facing +Z) -> yaw.
+fn to_world(
+    p: [f32; 3],
+    pivot: [f32; 3],
+    foot: f32,
+    origin: [f32; 3],
+    yaw: f32,
+    scale: f32,
+    rx: f32,
+    ry: f32,
+) -> [f32; 3] {
+    let lx = p[0] - pivot[0];
+    let ly = p[1] - pivot[1];
+    let lz = p[2] - pivot[2];
+
+    // Rotate X, then Y (the Z rotation of a few models is not needed here).
+    let (sin_x, cos_x) = rx.sin_cos();
+    let (y1, z1) = (ly * cos_x - lz * sin_x, ly * sin_x + lz * cos_x);
+    let (sin_y, cos_y) = ry.sin_cos();
+    let x1 = lx * cos_y + z1 * sin_y;
+    let z2 = -lx * sin_y + z1 * cos_y;
+
+    // Model space -> our space, scaled to blocks.
+    let wx = (pivot[0] + x1) * scale;
+    let wy = (foot - (pivot[1] + y1)) * scale;
+    let wz = -(pivot[2] + z2) * scale;
+
+    let (sin_a, cos_a) = yaw.sin_cos();
+    [
+        origin[0] + wx * cos_a - wz * sin_a,
+        origin[1] + wy,
+        origin[2] + wx * sin_a + wz * cos_a,
+    ]
 }
 
-/// Texture and scale for a mob type id from `S0F SpawnMob`.
-fn mob_appearance(mob_type: u8) -> (&'static str, f32) {
+/// Model, texture and size for a mob type id from `S0F SpawnMob`.
+fn mob_appearance(mob_type: u8) -> Appearance {
     match mob_type {
-        54 => ("zombie", 1.0),
-        50 => ("creeper", 0.9),
-        51 => ("skeleton", 1.0),
-        52 => ("spider", 0.9),
-        90 => ("pig", 0.9),
-        91 => ("sheep", 0.9),
-        92 => ("cow", 1.1),
-        93 => ("chicken", 0.7),
-        95 => ("wolf", 0.9),
-        120 => ("villager", 1.0),
-        _ => ("zombie", 1.0),
+        50 => appearance("creeper", "creeper", 1.0),
+        51 => appearance("skeleton", "skeleton", 1.0),
+        52 => appearance("spider", "spider", 1.0),
+        54 => appearance("zombie", "zombie", 1.0),
+        55 => appearance("slime", "slime", 1.0),
+        56 => appearance("ghast", "ghast", 4.5),
+        57 => appearance("zombie", "zombie_pigman", 1.0),
+        58 => appearance("enderman", "enderman", 1.0),
+        59 => appearance("spider", "cave_spider", 0.7),
+        60 => appearance("silverfish", "silverfish", 1.0),
+        61 => appearance("blaze", "blaze", 1.0),
+        62 => appearance("magmacube", "magma_cube", 1.0),
+        65 => appearance("bat", "bat", 1.0),
+        66 => appearance("witch", "witch", 1.0),
+        67 => appearance("biped", "wither", 1.0),
+        68 => appearance("biped", "guardian", 1.0),
+        90 => quadruped("pig", "pig"),
+        91 => quadruped("sheep1", "sheep"),
+        92 => quadruped("cow", "cow"),
+        93 => appearance("chicken", "chicken", 1.0),
+        94 => appearance("squid", "squid", 1.0),
+        95 => quadruped("wolf", "wolf"),
+        96 => quadruped("cow", "mooshroom"),
+        98 => quadruped("ocelot", "ocelot"),
+        99 => appearance("irongolem", "iron_golem", 1.0),
+        100 => quadruped("horse", "horse"),
+        101 => appearance("rabbit", "rabbit", 1.0),
+        120 => appearance("villager", "villager", 1.0),
+        _ => appearance("biped", "steve", 1.0),
     }
 }
 
@@ -468,4 +489,94 @@ pub fn skins_from_atlas(
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bounds(model_type: u8) -> ([f32; 3], [f32; 3]) {
+        let mut store = EntityStore::default();
+        let look = mob_appearance(model_type);
+        // A 64x64 white skin stands in for the real texture.
+        let rect = Rect { u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0, x: 0, y: 0, w: 64, h: 64 };
+        let skin = Skin { rect, tex_width: 64.0, tex_height: 64.0 };
+        let skins = HashMap::from([(look.texture, skin), ("steve", skin)]);
+        let _ = look.model;
+        store.insert(RemoteEntity::new(
+            -1,
+            EntityKind::Mob { mob_type: model_type, name: String::new() },
+            [0.0, 0.0, 0.0],
+        ));
+        let mut out = Vec::new();
+        emit_entity(&mut out, &store, &skins, [0.0, 0.0, 0.0], 0.0, 1e9);
+        let mut min = [f32::MAX; 3];
+        let mut max = [f32::MIN; 3];
+        for vertex in &out {
+            for axis in 0..3 {
+                min[axis] = min[axis].min(vertex.pos[axis]);
+                max[axis] = max[axis].max(vertex.pos[axis]);
+            }
+        }
+        (min, max)
+    }
+
+    #[test]
+    fn zombie_stands_on_the_ground() {
+        let (min, max) = bounds(54);
+        assert!(min[1].abs() < 1e-3, "pés fora do chão: {}", min[1]);
+        assert!((max[1] - 1.875).abs() < 1e-3, "altura do zumbi: {}", max[1]);
+        // 8 units de corpo mais os bracos, tudo escalado por 0.9375/16.
+        let width = max[0] - min[0];
+        assert!((width - 0.9375).abs() < 1e-3, "largura: {width}");
+    }
+
+    #[test]
+    fn quadrupeds_lie_along_z() {
+        // `ModelQuadruped.setRotationAngles` deita o corpo: o animal fica mais
+        // comprido no eixo z do que alto.
+        for id in [90u8, 91, 92, 95] {
+            let (min, max) = bounds(id);
+            let length = max[2] - min[2];
+            let height = max[1] - min[1];
+            assert!(min[1].abs() < 1e-2, "mob {id} fora do chao: {}", min[1]);
+            assert!(length > height, "mob {id}: comprimento {length} x altura {height}");
+            assert!(length > 1.0, "mob {id} curto demais: {length}");
+        }
+    }
+
+    #[test]
+    fn iron_golem_is_tall() {
+        let (min, max) = bounds(99);
+        assert!(min[1].abs() < 1e-2, "pés fora do chão: {}", min[1]);
+        assert!(max[1] > 2.0, "golem baixo demais: {}", max[1]);
+    }
+
+    #[test]
+    fn mob_faces_the_camera() {
+        // With yaw 0 the model's front must point at +Z, so the front face has
+        // to be the one closest to a viewer standing at +Z.
+        let mut store = EntityStore::default();
+        let rect = Rect { u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0, x: 0, y: 0, w: 64, h: 64 };
+        let skin = Skin { rect, tex_width: 64.0, tex_height: 64.0 };
+        let skins = HashMap::from([("zombie", skin)]);
+        let mut entity = RemoteEntity::new(
+            -1,
+            EntityKind::Mob { mob_type: 54, name: String::new() },
+            [0.0, 0.0, 0.0],
+        );
+        entity.yaw = 0.0;
+        entity.target_yaw = 0.0;
+        store.insert(entity);
+        let mut out = Vec::new();
+        emit_entity(&mut out, &store, &skins, [0.0, 0.0, 0.0], 0.0, 1e9);
+        // Head front face (uv 8..16 of a 64px skin) should sit at z = +0.1875.
+        let front: Vec<_> = out
+            .iter()
+            .filter(|vertex| vertex.uv[0] > 0.12 && vertex.uv[0] < 0.26 && vertex.pos[1] > 1.5)
+            .collect();
+        assert!(!front.is_empty());
+        let z = front.iter().map(|v| v.pos[2]).fold(f32::MIN, f32::max);
+        assert!((z - 0.234375).abs() < 1e-3, "face frontal em z = {z}");
+    }
 }

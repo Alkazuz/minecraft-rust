@@ -91,6 +91,8 @@ struct State {
     screenshot_delay: f32,
     /// Optional fixed view direction, for comparable screenshots.
     look: Option<(f32, f32)>,
+    /// Debug: a mob drawn in front of the camera to check the models.
+    preview_mob: Option<u8>,
     sound: SoundEngine,
 }
 
@@ -223,9 +225,13 @@ impl ApplicationHandler for App {
             screenshot: self.args.screenshot.clone(),
             screenshot_delay: self.args.screenshot_delay,
             look: self.args.look,
+            preview_mob: self.args.preview_mob,
             sound,
         };
-        state.grab_mouse(true);
+        // The cursor stays free until the player clicks in the window: grabbing
+        // at startup locks it inside the game and the other windows stop
+        // answering until the user alt-tabs away.
+        state.window.focus_window();
         self.state = Some(state);
     }
 
@@ -348,11 +354,12 @@ impl ApplicationHandler for App {
 impl State {
     fn grab_mouse(&mut self, grab: bool) {
         if grab {
-            // Windows only honours a grab while the window has focus, and some
-            // backends refuse `Locked`; fall back to confining the cursor so
-            // the camera still turns.
+            // A grab on an unfocused window is refused, and `Confined` would
+            // then trap the cursor inside the game so no other window could be
+            // clicked; only confine the cursor while we do own the focus.
             let ok = self.window.set_cursor_grab(CursorGrabMode::Locked).is_ok()
-                || self.window.set_cursor_grab(CursorGrabMode::Confined).is_ok();
+                || (self.window.has_focus()
+                    && self.window.set_cursor_grab(CursorGrabMode::Confined).is_ok());
             self.grabbed = ok;
             self.window.set_cursor_visible(!ok);
             if !ok {
@@ -590,6 +597,23 @@ impl State {
         self.camera.update();
 
         // Entity and selection geometry for this frame.
+        // Debug: a mob parked in front of the camera, to check the models.
+        if let Some(mob) = self.preview_mob {
+            let yaw = self.camera.yaw.to_radians();
+            let (fx, fz) = (-yaw.sin() as f64, yaw.cos() as f64);
+            let ground = self.camera.pos[1] - eye;
+            let pos = [self.camera.pos[0] + fx * 3.0, ground, self.camera.pos[2] + fz * 3.0];
+            let mut model = mc_client::RemoteEntity::new(
+                -999,
+                mc_client::EntityKind::Mob { mob_type: mob, name: String::new() },
+                pos,
+            );
+            model.yaw = self.camera.yaw + 180.0;
+            model.target_yaw = model.yaw;
+            model.prev_yaw = model.yaw;
+            self.game.entities.clear();
+            self.game.entities.insert(model);
+        }
         let camera_pos = self.camera.pos;
         let mut entities = self.game.build_entity_geometry(camera_pos, partial);
         let (mut held_block, mut held_item, mut held_arm) =

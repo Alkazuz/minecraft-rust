@@ -26,6 +26,9 @@ pub struct Args {
     pub time: Option<i64>,
     /// Overrides the view direction for screenshots (yaw, pitch in degrees).
     pub look: Option<(f32, f32)>,
+    /// Draws one synthetic mob of this id in front of the camera, to check the
+    /// models without hunting for the mob in the world.
+    pub preview_mob: Option<u8>,
 }
 
 impl Default for Args {
@@ -48,6 +51,7 @@ impl Default for Args {
             demo_items: false,
             time: None,
             look: None,
+            preview_mob: None,
         }
     }
 }
@@ -103,6 +107,10 @@ impl Args {
                         yaw.parse::<f32>().unwrap_or(0.0),
                         pitch.parse::<f32>().unwrap_or(0.0),
                     ));
+                }
+                "--mob" => {
+                    let value = it.next().ok_or_else(|| anyhow::anyhow!("--mob needs an id"))?;
+                    args.preview_mob = value.parse::<u8>().ok();
                 }
                 "--time" => {
                     let value = it.next().ok_or_else(|| anyhow::anyhow!("--time needs a value"))?;
@@ -198,6 +206,7 @@ OPTIONS:
         --auto-walk                 Hold the forward key (useful with --headless)
         --screenshot <path>         Render one frame to a PNG and exit
         --screenshot-delay <secs>   Wait this long before the screenshot (default 8)
+        --mob <id>                  Draw this mob in front of the camera (debug)
         --open-inventory            Show the player inventory on start
 
 KEYS:
