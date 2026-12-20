@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
-use mc_render::{mesh_section, Atlas, Renderer, SectionMesh};
+use mc_render::{mesh_section, Atlas, Colorizer, Renderer, SectionMesh};
 use mc_world::world::World;
 
 type SectionKey = (i32, i32, u8);
@@ -27,13 +27,15 @@ pub struct MeshScheduler {
     /// Revision of the geometry currently on the GPU.
     uploaded: HashMap<SectionKey, u32>,
     pool: rayon::ThreadPool,
+    /// Biome tint lookup shared by the mesh threads.
+    colorizer: Arc<Colorizer>,
     /// Sections queued per frame.
     pub budget: usize,
     pub sections_meshed_last_frame: usize,
 }
 
 impl MeshScheduler {
-    pub fn new(threads: usize) -> Self {
+    pub fn new(threads: usize, colorizer: Arc<Colorizer>) -> Self {
         let (tx, rx) = channel();
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads.max(1))
@@ -46,6 +48,7 @@ impl MeshScheduler {
             in_flight: HashSet::new(),
             uploaded: HashMap::new(),
             pool,
+            colorizer,
             budget: 8,
             sections_meshed_last_frame: 0,
         }
@@ -103,9 +106,10 @@ impl MeshScheduler {
             let key = (cx, cz, sy as u8);
             self.in_flight.insert(key);
             let atlas = atlas.clone();
+            let colorizer = self.colorizer.clone();
             let tx = self.tx.clone();
             self.pool.spawn(move || {
-                let mesh = mesh_section(&padded, sy, &atlas, sun, gamma);
+                let mesh = mesh_section(&padded, sy, &atlas, sun, gamma, &colorizer);
                 let _ = tx.send(MeshResult { key, revision, mesh });
             });
         }

@@ -21,6 +21,11 @@ pub struct Args {
     pub open_inventory: bool,
     /// Fills the inventory with sample stacks, to check the item icons.
     pub demo_items: bool,
+    /// Freezes the world time at this tick count, for A/B screenshots against
+    /// the Java client at a known time of day.
+    pub time: Option<i64>,
+    /// Overrides the view direction for screenshots (yaw, pitch in degrees).
+    pub look: Option<(f32, f32)>,
 }
 
 impl Default for Args {
@@ -41,6 +46,8 @@ impl Default for Args {
             screenshot_delay: 8.0,
             open_inventory: false,
             demo_items: false,
+            time: None,
+            look: None,
         }
     }
 }
@@ -89,6 +96,18 @@ impl Args {
                 "--auto-walk" => args.auto_walk = true,
                 "--open-inventory" => args.open_inventory = true,
                 "--demo-items" => args.demo_items = true,
+                "--yaw" => {
+                    let yaw = it.next().ok_or_else(|| anyhow::anyhow!("--yaw needs a value"))?;
+                    let pitch = it.next().unwrap_or_else(|| "0".to_string());
+                    args.look = Some((
+                        yaw.parse::<f32>().unwrap_or(0.0),
+                        pitch.parse::<f32>().unwrap_or(0.0),
+                    ));
+                }
+                "--time" => {
+                    let value = it.next().ok_or_else(|| anyhow::anyhow!("--time needs a value"))?;
+                    args.time = value.parse::<i64>().ok();
+                }
                 "--screenshot" => {
                     let path = it
                         .next()

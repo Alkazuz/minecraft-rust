@@ -42,6 +42,9 @@ pub struct Game {
     /// Local `doDaylightCycle` gamerule: when set the client advances
     /// `world_time` by one every tick, like `WorldClient.tick`.
     pub daylight_cycle: bool,
+    /// Pins the clock (`--time`), so two clients can be compared at the same
+    /// time of day.
+    pub time_override: Option<i64>,
     pub sky_light: f32,
     pub chat: Vec<String>,
     pub username: String,
@@ -98,6 +101,7 @@ impl Game {
         item_atlas: Arc<ItemAtlas>,
         view_distance: i32,
         mesh_threads: usize,
+        colorizer: Arc<mc_render::Colorizer>,
     ) -> Self {
         Self {
             world: World::new(0),
@@ -109,12 +113,13 @@ impl Game {
             tick_count: 0,
             world_time: 0,
             daylight_cycle: true,
+            time_override: None,
             sky_light: 1.0,
             chat: Vec::new(),
             username: String::new(),
             server_address: String::new(),
             disconnect_reason: None,
-            meshes: MeshScheduler::new(mesh_threads),
+            meshes: MeshScheduler::new(mesh_threads, colorizer),
             atlas,
             gui_atlas,
             item_atlas,
@@ -486,6 +491,12 @@ impl Game {
                 }
             }
             Clientbound::TimeUpdate { world_age, time_of_day } => {
+                if let Some(t) = self.time_override {
+                    self.world_time = t;
+                    self.daylight_cycle = false;
+                    let _ = world_age;
+                    return;
+                }
                 // `WorldClient.setWorldTime`: a negative time means the server
                 // froze the daylight cycle. The sign is a flag, not a value —
                 // the real time is its absolute value.
@@ -754,7 +765,8 @@ impl Game {
 
     /// Vanilla `World.getSkyColor`: the biome sky colour scaled by daylight.
     pub fn sky_color(&self) -> [f32; 3] {
-        let base = biome_sky_color(self.biome_temperature());
+        let temp = mc_world::biome::info(self.player_biome()).temperature;
+        let base = biome_sky_color(temp);
         let f = self.daylight();
         [base[0] * f, base[1] * f, base[2] * f]
     }
@@ -786,11 +798,6 @@ impl Game {
         [f * 0.9 + 0.1, f * 0.9 + 0.1, f * 0.85 + 0.15]
     }
 
-    fn biome_temperature(&self) -> f32 {
-        let p = &self.player.motion.pos;
-        biome_temperature(self.world.biome(p[0].floor() as i32, p[2].floor() as i32))
-    }
-
     pub fn player_biome(&self) -> u8 {
         let p = &self.player.motion.pos;
         self.world.biome(p[0].floor() as i32, p[2].floor() as i32)
@@ -803,6 +810,61 @@ impl Game {
             fog: self.fog_color(),
             light: self.sky_light,
         }
+    }
+
+    /// Vanilla `RenderGlobal.renderSky`'s sun and moon quads.
+    ///
+    /// The quads live in a space rotated `celestialAngle * 360` about X and
+    /// then -90 degrees about Y, at ±100 blocks from the eye.
+    pub fn build_celestial(&self, camera: &mc_render::Camera) -> (Vec<mc_render::Vertex>, Vec<mc_render::Vertex>) {
+        use mc_render::Vertex;
+        if !self.world.is_surface() {
+            return (Vec::new(), Vec::new());
+        }
+        let angle = (self.celestial_angle() * 360.0).to_radians();
+        let (sin, cos) = angle.sin_cos();
+        let eye = [camera.pos[0] as f32, camera.pos[1] as f32, camera.pos[2] as f32];
+
+        // Sky-space (x, y, z) -> world offset, matching Rx(angle) * then
+        // Ry(-90).
+        let rotate = |x: f32, y: f32, z: f32| {
+            let yy = y * cos - z * sin;
+            let zz = y * sin + z * cos;
+            [eye[0] - zz, eye[1] + yy, eye[2] + x]
+        };
+
+        let quad = |size: f32, height: f32, uv0: [f32; 2], uv1: [f32; 2], alpha: u8| {
+            let color = [255, 255, 255, alpha];
+            let corners = [
+                (rotate(-size, height, -size), [uv0[0], uv0[1]]),
+                (rotate(size, height, -size), [uv1[0], uv0[1]]),
+                (rotate(size, height, size), [uv1[0], uv1[1]]),
+                (rotate(-size, height, size), [uv0[0], uv1[1]]),
+            ];
+            let mut out = Vec::with_capacity(12);
+            // Both windings: culling is off in the sky, like vanilla.
+            for order in [[0, 1, 2, 0, 2, 3], [0, 2, 1, 0, 3, 2]] {
+                for i in order {
+                    let (pos, uv) = corners[i];
+                    out.push(Vertex { pos, uv, color });
+                }
+            }
+            out
+        };
+
+        let sun = quad(30.0, 100.0, [0.0, 0.0], [1.0, 1.0], 255);
+
+        // The moon texture holds eight phases in a 4x2 grid.
+        let phase = (self.world_time / 24000).rem_euclid(8) as u32;
+        let k = phase % 4;
+        let row = phase / 4 % 2;
+        let u0 = k as f32 / 4.0;
+        let v0 = row as f32 / 2.0;
+        let u1 = (k + 1) as f32 / 4.0;
+        let v1 = (row + 1) as f32 / 2.0;
+        let moon = quad(20.0, -100.0, [u0, v0], [u1, v1], 255);
+
+        (sun, moon)
     }
 
     /// Builds vanilla's flat cloud layer (`RenderGlobal.renderClouds`).
@@ -888,7 +950,7 @@ impl Game {
     pub fn tick(&mut self) {
         self.tick_count += 1;
         // `WorldClient.tick` advances its own clock unless the server froze it.
-        if self.daylight_cycle {
+        if self.daylight_cycle && self.time_override.is_none() {
             self.world_time = self.world_time.wrapping_add(1);
         }
         self.update_sky();
@@ -1158,21 +1220,6 @@ impl Game {
 
     pub fn protocol_version(&self) -> i32 {
         PROTOCOL_VERSION
-    }
-}
-
-/// Vanilla biome temperatures (the ones `getSkyColorByTemp` reads).
-fn biome_temperature(biome: u8) -> f32 {
-    match biome {
-        0 | 24 => 0.5,          // ocean, deep ocean
-        2..=4 | 132 | 30..=31 => 0.7, // desert, hills, taiga
-        5..=6 | 134 | 133 => 0.25, // taiga
-        8..=9 | 130 | 131 => 0.8,  // swamp
-        12 | 13 | 140 | 149 | 151 => 2.0, // ice plains, ice mountains
-        21..=23 | 150 | 152 => 1.2,       // jungle
-        27 | 28 | 29 | 157 => 0.7,        // birch/roofed forest
-        32..=39 | 160..=161 => 1.0,       // mesa, savanna
-        _ => 0.8,                         // plains and everything else
     }
 }
 

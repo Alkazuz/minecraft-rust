@@ -34,6 +34,7 @@ pub fn run(
 
     let gui_atlas = std::sync::Arc::new(atlas::build_gui_atlas(&assets));
     let item_atlas = std::sync::Arc::new(atlas::build_item_atlas(&assets));
+    let colorizer = std::sync::Arc::new(mc_render::Colorizer::new(&assets));
     let mut game = Game::new(
         atlas,
         &entity_atlas.rects,
@@ -41,6 +42,7 @@ pub fn run(
         item_atlas,
         view_distance,
         2,
+        colorizer,
     );
     let (tx, rx) = channel();
     let handle = net::spawn(server.0.clone(), server.1, username.clone(), false, tx);

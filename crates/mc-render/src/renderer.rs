@@ -80,6 +80,8 @@ pub struct Renderer {
     pub config: wgpu::SurfaceConfiguration,
 
     chunk_pipeline: wgpu::RenderPipeline,
+    /// Additive, two-sided variant used for the sun and the moon.
+    celestial_pipeline: wgpu::RenderPipeline,
     /// Full-screen gradient drawn behind the world.
     sky_pipeline: wgpu::RenderPipeline,
     hud_pipeline: wgpu::RenderPipeline,
@@ -115,6 +117,13 @@ pub struct Renderer {
     cloud_bind_group: wgpu::BindGroup,
     #[allow(dead_code)]
     cloud_texture: wgpu::Texture,
+    /// The sun and moon quads, textured separately from the block atlas.
+    sun_vertices: Vec<Vertex>,
+    moon_vertices: Vec<Vertex>,
+    sun_buffer: wgpu::Buffer,
+    moon_buffer: wgpu::Buffer,
+    sun_bind_group: wgpu::BindGroup,
+    moon_bind_group: wgpu::BindGroup,
     /// Sky colours for the current frame.
     sky: Sky,
     /// Bitmap font metrics, built from the player's own font sheet.
@@ -183,6 +192,20 @@ fn make_bind_group_with(
     })
 }
 
+/// Optional textures the renderer uploads at startup. Anything missing falls
+/// back to a 1x1 white pixel so the draw paths stay valid.
+#[derive(Default)]
+pub struct Textures {
+    /// The bitmap font sheet (`font/ascii`).
+    pub font: Option<crate::assets::Image>,
+    /// `environment/clouds`.
+    pub clouds: Option<crate::assets::Image>,
+    /// `environment/sun`.
+    pub sun: Option<crate::assets::Image>,
+    /// `environment/moon_phases`.
+    pub moon: Option<crate::assets::Image>,
+}
+
 /// Which texture a HUD quad samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HudTexture {
@@ -225,8 +248,7 @@ impl Renderer {
         entity_atlas: &crate::atlas::EntityAtlas,
         gui_atlas: &crate::atlas::GuiAtlas,
         item_atlas: &crate::atlas::ItemAtlas,
-        hud_image: Option<crate::assets::Image>,
-        cloud_image: Option<crate::assets::Image>,
+        textures: Textures,
     ) -> Self {
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -315,8 +337,8 @@ impl Renderer {
         let atlas_view = atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         // --- HUD texture ---------------------------------------------------
-        let font = hud_image.as_ref().map(crate::font::Font::build);
-        let (hud_w, hud_h, hud_pixels) = match &hud_image {
+        let font = textures.font.as_ref().map(crate::font::Font::build);
+        let (hud_w, hud_h, hud_pixels) = match &textures.font {
             Some(img) => (img.width.max(1), img.height.max(1), img.pixels.clone()),
             None => (1, 1, vec![255, 255, 255, 255]),
         };
@@ -349,7 +371,7 @@ impl Renderer {
         let hud_view = hud_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         // --- cloud texture --------------------------------------------------
-        let (cloud_w, cloud_h, cloud_pixels) = match &cloud_image {
+        let (cloud_w, cloud_h, cloud_pixels) = match &textures.clouds {
             Some(img) => (img.width.max(1), img.height.max(1), img.pixels.clone()),
             None => (1, 1, vec![255, 255, 255, 255]),
         };
@@ -380,6 +402,43 @@ impl Renderer {
             wgpu::Extent3d { width: cloud_w, height: cloud_h, depth_or_array_layers: 1 },
         );
         let cloud_view = cloud_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // --- sun and moon ---------------------------------------------------
+        let make_texture = |label: &str, image: Option<&crate::assets::Image>| {
+            let (w, h, pixels) = match image {
+                Some(img) => (img.width.max(1), img.height.max(1), img.pixels.clone()),
+                None => (1, 1, vec![255, 255, 255, 255]),
+            };
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            texture.create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        let sun_view = make_texture("sun", textures.sun.as_ref());
+        let moon_view = make_texture("moon-phases", textures.moon.as_ref());
 
         // --- entity texture -------------------------------------------------
         let entity_texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -505,6 +564,10 @@ impl Renderer {
             "cloud-bg",
             wgpu::AddressMode::Repeat,
         );
+        let sun_bind_group =
+            make_bind_group(&sun_view, "sun-bg");
+        let moon_bind_group =
+            make_bind_group(&moon_view, "moon-bg");
         let hud_bind_group = make_bind_group(&hud_view, "hud-bg");
         let entity_bind_group = make_bind_group(&entity_view, "entity-bg");
         let gui_view = gui_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -640,6 +703,76 @@ impl Renderer {
             cache: None,
         });
 
+        // The sun and moon textures are white-on-black without an alpha
+        // channel, so vanilla draws them additively and with culling off.
+        let celestial_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("celestial-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &chunk_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x3,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x2,
+                            offset: 12,
+                            shader_location: 1,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Unorm8x4,
+                            offset: 20,
+                            shader_location: 2,
+                        },
+                    ],
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &chunk_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::SrcAlpha,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let hud_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("hud-pipeline"),
             layout: Some(&pipeline_layout),
@@ -716,6 +849,8 @@ impl Renderer {
         let held_block_buffer = small_vertex_buffer("held-block-vertices", 4096);
         let held_item_buffer = small_vertex_buffer("held-item-vertices", 4096);
         let cloud_buffer = small_vertex_buffer("cloud-vertices", 16384);
+        let sun_buffer = small_vertex_buffer("sun-vertices", 64);
+        let moon_buffer = small_vertex_buffer("moon-vertices", 64);
 
         // Every batch gets room for MAX_HUD_QUADS quads: four vertices and
         // six indices each.
@@ -742,6 +877,7 @@ impl Renderer {
             surface,
             config,
             chunk_pipeline,
+            celestial_pipeline,
             sky_pipeline,
             hud_pipeline,
             camera_buffer,
@@ -774,6 +910,12 @@ impl Renderer {
             cloud_vertices: Vec::new(),
             cloud_bind_group,
             cloud_texture,
+            sun_vertices: Vec::new(),
+            moon_vertices: Vec::new(),
+            sun_buffer,
+            moon_buffer,
+            sun_bind_group,
+            moon_bind_group,
             sky: Sky::default(),
             animated: atlas.animated.clone(),
             atlas_cell: atlas.cell,
@@ -1110,6 +1252,14 @@ impl Renderer {
         self.cloud_vertices.extend_from_slice(vertices);
     }
 
+    /// Replaces the sun and moon quads for this frame.
+    pub fn set_celestial(&mut self, sun: &[Vertex], moon: &[Vertex]) {
+        self.sun_vertices.clear();
+        self.sun_vertices.extend_from_slice(sun);
+        self.moon_vertices.clear();
+        self.moon_vertices.extend_from_slice(moon);
+    }
+
     /// Draws one frame: world then HUD.
     pub fn render(&mut self, camera: &Camera, sky: Sky) {
         self.prepare_frame(camera, sky);
@@ -1209,6 +1359,23 @@ impl Renderer {
                 pass.draw(0..self.cloud_vertices.len() as u32, 0..1);
                 pass.set_bind_group(0, &self.chunk_bind_group, &[]);
             }
+
+            // Sun and moon sit in the sky, drawn additively over everything.
+            pass.set_pipeline(&self.celestial_pipeline);
+            if !self.sun_vertices.is_empty() {
+                self.queue.write_buffer(&self.sun_buffer, 0, bytemuck::cast_slice(&self.sun_vertices));
+                pass.set_bind_group(0, &self.sun_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.sun_buffer.slice(..));
+                pass.draw(0..self.sun_vertices.len() as u32, 0..1);
+            }
+            if !self.moon_vertices.is_empty() {
+                self.queue.write_buffer(&self.moon_buffer, 0, bytemuck::cast_slice(&self.moon_vertices));
+                pass.set_bind_group(0, &self.moon_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.moon_buffer.slice(..));
+                pass.draw(0..self.moon_vertices.len() as u32, 0..1);
+            }
+            pass.set_pipeline(&self.chunk_pipeline);
+            pass.set_bind_group(0, &self.chunk_bind_group, &[]);
 
             let frustum = camera.frustum();
             for mesh in self.meshes.values() {

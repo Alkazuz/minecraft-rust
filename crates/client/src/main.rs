@@ -16,7 +16,7 @@ use mc_proto::net;
 use mc_render::assets::Assets;
 use mc_render::atlas;
 use mc_render::camera::Camera;
-use mc_render::Renderer;
+use mc_render::{Renderer, Textures};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, ElementState, MouseButton, WindowEvent};
@@ -89,6 +89,8 @@ struct State {
     frame_count: u64,
     screenshot: Option<std::path::PathBuf>,
     screenshot_delay: f32,
+    /// Optional fixed view direction, for comparable screenshots.
+    look: Option<(f32, f32)>,
     sound: SoundEngine,
 }
 
@@ -139,8 +141,12 @@ impl ApplicationHandler for App {
             &self.args.assets_dir,
             &self.args.resource_packs,
         )));
-        let font = assets.font();
-        let clouds = assets.texture("environment/clouds");
+        let textures = Textures {
+            font: assets.font(),
+            clouds: assets.texture("environment/clouds"),
+            sun: assets.texture("environment/sun"),
+            moon: assets.texture("environment/moon_phases"),
+        };
         let renderer = Renderer::new(
             &instance,
             surface,
@@ -150,10 +156,10 @@ impl ApplicationHandler for App {
             &entity_atlas,
             &gui_atlas,
             &item_atlas,
-            font,
-            clouds,
+            textures,
         );
 
+        let colorizer = Arc::new(mc_render::Colorizer::new(&assets));
         let mut game = Game::new(
             atlas,
             &entity_atlas.rects,
@@ -161,7 +167,14 @@ impl ApplicationHandler for App {
             Arc::new(item_atlas),
             self.args.view_distance,
             self.args.mesh_threads,
+            colorizer,
         );
+
+        if let Some(t) = self.args.time {
+            game.world_time = t;
+            game.time_override = Some(t);
+            game.daylight_cycle = false;
+        }
 
         if self.args.demo_items {
             game.fill_demo_inventory();
@@ -208,6 +221,7 @@ impl ApplicationHandler for App {
             frame_count: 0,
             screenshot: self.args.screenshot.clone(),
             screenshot_delay: self.args.screenshot_delay,
+            look: self.args.look,
             sound,
         };
         state.grab_mouse(true);
@@ -539,6 +553,10 @@ impl State {
         ];
         self.camera.yaw = player.motion.yaw;
         self.camera.pitch = player.motion.pitch;
+        if let Some((yaw, pitch)) = self.look {
+            self.camera.yaw = yaw;
+            self.camera.pitch = pitch;
+        }
         self.camera.update();
 
         // Entity and selection geometry for this frame.
@@ -631,6 +649,8 @@ impl State {
 
         let sky = self.game.sky();
         self.renderer.set_cloud_vertices(&self.game.build_clouds());
+        let (sun, moon) = self.game.build_celestial(&self.camera);
+        self.renderer.set_celestial(&sun, &moon);
 
         if let Some(path) = self.screenshot.clone() {
             if !self.captured && self.fps_counter.elapsed_ms() >= self.screenshot_delay * 1000.0 {

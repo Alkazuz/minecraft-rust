@@ -4,6 +4,7 @@
 pub mod assets;
 pub mod atlas;
 pub mod camera;
+pub mod color;
 pub mod font;
 pub mod mesher;
 pub mod renderer;
@@ -11,9 +12,10 @@ pub mod renderer;
 pub use assets::{Assets, Image};
 pub use atlas::{Atlas, GuiAtlas, ItemAtlas};
 pub use camera::Camera;
+pub use color::Colorizer;
 pub use font::{Font, Glyph};
 pub use mesher::{mesh_section, SectionMesh, Vertex};
-pub use renderer::{HudTexture, HudVertex, Renderer, Sky};
+pub use renderer::{HudTexture, HudVertex, Renderer, Sky, Textures};
 
 /// Converts one sRGB-encoded colour channel to linear space.
 ///

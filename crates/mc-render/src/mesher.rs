@@ -146,6 +146,7 @@ pub fn mesh_section(
     atlas: &Atlas,
     sun: f32,
     gamma: f32,
+    colorizer: &crate::color::Colorizer,
 ) -> SectionMesh {
     let ctx = MeshContext { atlas, sun, gamma };
     let mut mesh = SectionMesh {
@@ -175,7 +176,7 @@ pub fn mesh_section(
                 let world_z = padded.base_z + z;
                 let biome = padded.biome_at(x, z);
                 let rects = ctx.atlas_rect(state);
-                let tint = biome_tint(def.tint, biome);
+                let tint = tint_color(def.tint, biome, world_x, world_z, colorizer);
 
                 match def.kind {
                     Kind::Cross | Kind::Cobweb => {
@@ -586,29 +587,19 @@ fn block_boxes(id: u16, meta: u8) -> Vec<RenderBox> {
     }
 }
 
-/// Grass/foliage/water tints per biome, matching vanilla's palette closely
-/// enough that plains/forest/desert read correctly.
+/// Biome tint for one block, from the vanilla colormaps.
 #[inline]
-pub fn biome_tint(tint: block::Tint, biome: u8) -> [f32; 3] {
-    let (grass, foliage) = match biome {
-        0 | 10 => ([0.56, 0.74, 0.35], [0.48, 0.68, 0.32]), // ocean, frozen ocean
-        1 | 129 => ([0.56, 0.74, 0.35], [0.48, 0.68, 0.32]), // plains
-        2..=4 | 132 | 30..=31 | 27 | 28 | 29 | 157 => {
-            ([0.47, 0.65, 0.30], [0.38, 0.58, 0.26])
-        } // forest/taiga
-        5..=6 | 134 | 133 => ([0.47, 0.65, 0.30], [0.38, 0.58, 0.26]), // taiga
-        7 | 11 => ([0.47, 0.65, 0.30], [0.38, 0.58, 0.26]),  // river
-        8..=9 | 130 | 131 => ([0.56, 0.74, 0.35], [0.48, 0.68, 0.32]), // swamp
-        12..=21 | 149 | 151 => ([0.63, 0.68, 0.31], [0.60, 0.66, 0.30]), // desert/savanna
-        32..=39 | 160..=161 => ([0.65, 0.63, 0.30], [0.58, 0.58, 0.28]), // warm
-        23..=26 | 152 | 153 => ([0.56, 0.74, 0.35], [0.48, 0.68, 0.32]), // jungle-ish
-        _ => ([0.56, 0.74, 0.35], [0.48, 0.68, 0.32]),
-    };
-    let color = match tint {
+fn tint_color(
+    tint: block::Tint,
+    biome: u8,
+    x: i32,
+    z: i32,
+    colorizer: &crate::color::Colorizer,
+) -> [f32; 3] {
+    match tint {
         block::Tint::None => [1.0, 1.0, 1.0],
-        block::Tint::Grass => grass,
-        block::Tint::Foliage => foliage,
-        block::Tint::Water => [0.25, 0.42, 0.90],
-    };
-    color
+        block::Tint::Grass => crate::color::grass_color(biome, x, z, colorizer),
+        block::Tint::Foliage => crate::color::foliage_color(biome, colorizer),
+        block::Tint::Water => crate::color::water_color(biome),
+    }
 }

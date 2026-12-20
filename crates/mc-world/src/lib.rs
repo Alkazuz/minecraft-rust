@@ -5,12 +5,14 @@
 //! float/double mix) so that server-side anticheats that compare our motion to
 //! the motion the server simulates see no discrepancy.
 
+pub mod biome;
 pub mod block;
 pub mod chunk;
 pub mod math;
 pub mod physics;
 pub mod world;
 
+pub use biome::BiomeInfo;
 pub use block::{BlockDef, Kind};
 pub use chunk::ChunkColumn;
 pub use math::Aabb;
